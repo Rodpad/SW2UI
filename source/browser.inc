@@ -307,7 +307,7 @@ static void drawBrowser() {
       const string t = k[0] == '{' ? string(1, k[1]) : k;
       gfx::badge(t, kx, ky, kw, kw, kw / 2, keyFill, t.size() > 1 ? 13 : 18, keyInk, gfx::BOLD);
     }
-    textMid(label, kx + kw + 10, ly, btnH(), BTN_TEXT, flash ? col(C_PANEL) : col(dim ? C_DIM : L.lit ? C_ACCENT : C_TEXT));
+    buttonTextMid(label, kx + kw + 10, ly, btnH(), BTN_TEXT, flash ? col(C_PANEL) : col(dim ? C_DIM : L.lit ? C_ACCENT : C_TEXT));
     addHit(lx - g / 2, ly - 4, bw + g, btnH() + 8, L.tap);
   }
 }

@@ -51,6 +51,13 @@ static float glyphText(const string& s, float x, float y, float size, Color c, g
 static float textMid(const string& s, float x, float y, float h, float size, Color c, gfx::Font f = gfx::REGULAR) {
   return glyphText(s, x, y + (h - size * 1.25f) / 2, size, c, f);
 }
+// Align the label's capital height with the centre of its controller badge. Using a fixed
+// reference glyph keeps a consistent baseline for labels with lowercase and descenders.
+static float buttonTextMid(const string& s, float x, float y, float h, float size, Color c) {
+  float x0, y0, x1, y1;
+  gfx::textInk("H", size, gfx::REGULAR, x0, y0, x1, y1);
+  return glyphText(s, x, y + h / 2 - (y0 + y1) / 2, size, c);
+}
 // A button's letter or symbol (A, -, +, LS, x, F...): its ink centred on (mx, my), not its font box (a capital
 // has empty room on its right and none below; a minus sign sits at a letter's middle height, not the box's).
 static void inkMid(const string& s, float mx, float my, float size, Color c, gfx::Font f = gfx::REGULAR) {
@@ -159,7 +166,7 @@ static bool drawTabBack(float rowX, float rowW, float cy, bool focus, std::funct
   const Color fill = keyFillOf(1), ink = keyInkOf(1);  // (the theme's B colours, as in the footer)
   if (singleJoyConConnected) { gfx::rect(kx, ky, kw, kw, fill, kw / 2); drawFaceGlyph(1, kx + (kw - glyphWidth(17)) / 2, ky + (kw - 17 * 1.25f) / 2, 17, ink); }
   else gfx::badge("B", kx, ky, kw, kw, kw / 2, fill, 15, ink, gfx::BOLD);
-  textMid("Back", kx + kw + 8, cy, tabH(), TAB_TEXT, col(lit ? C_TEXT : C_DIM));
+  buttonTextMid("Back", kx + kw + 8, cy, tabH(), TAB_TEXT, col(lit ? C_TEXT : C_DIM));
   addHit(bx, cy - 6, BACK_W, tabH() + 12, tap);
   return held;
 }
