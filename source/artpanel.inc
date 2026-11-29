@@ -35,6 +35,19 @@ static void drawArtPanel(float x, float y, float w, float h, const Rom* rom) {
       boxHitW = fw * 1.25f + pad;
       detX = x + pad + fw * 1.25f + 10; detW = x + w - pad - detX; detTop = y + 18;
     }
+    float swing;
+#ifdef SW2_SNES_BOX_ROTATE
+    {  // Turn continuously, pausing while dragged; keep the user's chosen angle on release.
+      static double last = 0; static float angle = 0; static string game;
+      const double now = nowMs(), dt = last ? std::min(0.1, (now - last) / 1000.0) : 0; last = now;
+      if (game != rom->name) { game = rom->name; angle = 0; }
+      if (!(touchIsDown && now - artTouchedAt < 150)) {
+        angle = fmodf(angle + (float)dt * 24.0f, 360.0f);
+        artPitch *= (float)exp(-dt * 8);
+      }
+      swing = angle;
+    }
+#else
     {  // let go: ease back to the normal swing (the shortest way round)
       static double last = 0; const double now = nowMs(), dt = last ? std::min(0.1, (now - last) / 1000.0) : 0; last = now;
       if (!(touchIsDown && now - artTouchedAt < 150)) {
@@ -47,7 +60,8 @@ static void drawArtPanel(float x, float y, float w, float h, const Rom* rom) {
       }
     }
     // an even, slow swing left and right, from facing straight ahead when the game is highlighted
-    const float swing = 32 * sinf((float)((nowMs() - artSince) / 1000.0) * 0.55f);
+    swing = 32 * sinf((float)((nowMs() - artSince) / 1000.0) * 0.55f);
+#endif
     const float yaw = swing + artYaw, pitch = 6 + artPitch;
     // for now (until the ScreenScraper sides): the front's art on a black box
     gfx::clip((int)x + 2, (int)y + 2, (int)w - 4, (int)h - 4);  // never past the panel's border, however it is turned

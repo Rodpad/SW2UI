@@ -189,10 +189,16 @@ static void drawBrowser() {
           const double over = cw - tileW, speed = 40, cycle = 1.0 + over / speed + 1.5;
           const double at = fmod((nowMs() - capSince) / 1000.0, cycle);
           const float off = at < 1.0 ? 0 : (float)std::min(over, (at - 1.0) * speed);
-          gfx::clip((int)tx, (int)(ty + coverH), (int)tileW, (int)capH + 4);
-          textMid(title, tx - off, ty + coverH + 2, capH, rowSmall(), col(C_TEXT));
-          gfx::noClip();
-          gfx::clip((int)cx + 2, (int)cy + 4, (int)gridW - 4, (int)listH - 8);  // (the grid's own clip again)
+          // clip() replaces the grid clip, so intersect the title window with the grid first.
+          const int gx = (int)cx + 2, gy = (int)cy + 4, gw = (int)gridW - 4, gh = (int)listH - 8;
+          const int mx = (int)tx, my = (int)(ty + coverH), mw = (int)tileW, mh = (int)capH + 4;
+          const int x0 = std::max(gx, mx), y0 = std::max(gy, my);
+          const int x1 = std::min(gx + gw, mx + mw), y1 = std::min(gy + gh, my + mh);
+          if (x1 > x0 && y1 > y0) {
+            gfx::clip(x0, y0, x1 - x0, y1 - y0);
+            textMid(title, tx - off, ty + coverH + 2, capH, rowSmall(), col(C_TEXT));
+            gfx::clip(gx, gy, gw, gh);  // restore the grid clip for the remaining tiles
+          }
         } else {
           const string cap = gfx::ellipsize(title, tileW, rowSmall());
           textMid(cap, tx + (tileW - gfx::textWidth(cap, rowSmall())) / 2, ty + coverH + 2, capH, rowSmall(), col(sel ? C_TEXT : C_DIM));
