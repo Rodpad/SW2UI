@@ -212,9 +212,9 @@ static float legendWidth(const vector<string>& labels) {  // the widest of a leg
   float w = 0; for (auto& l : labels) w = std::max(w, gfx::textWidth(l, BTN_TEXT));
   return roundf(30 + 10 + w + 28 + 2 * thickPad());
 }
-// The footer's buttons, left to right, by their action (pressFooter): Play 0, Favourite 1, Search 2, Refresh 4 (Y),
-// Settings 3 (X), Sort 7 (the next sort order, as the header's), View 9 (the four views in turn), Exit 5.
-static const int FOOT_IDS[8] = {0, 1, 2, 4, 3, 7, 9, 5};  // (Y Refresh, X Settings)
+// The footer's buttons, left to right, by their action (pressFooter): Play 0, Favourite 1, Settings 3,
+// Search 2, Refresh 4, Sort 7, View 9, Exit 5.
+static const int FOOT_IDS[8] = {0, 1, 3, 2, 4, 7, 9, 5};
 static const int FOOT_N = 8, FOOT_EXIT = 7;  // (Exit's place)
 static vector<float> footerWidths(float room = 1e9f) {  // every footer button one width: the longest label's, or less to fit the row
   const float natural = legendWidth({"Play", "Favourite", "Search", "Settings", "Refresh", "Sort", "View", "Exit", "Confirm exit"});

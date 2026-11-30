@@ -13,16 +13,16 @@ static void drawMessage() {
     addHit(0, 0, gfx::UI_W, gfx::UI_H, [] { touchPress |= B_A; });
     return;
   }
-  // a question: two buttons, A the first, B the second
+  // Choose with left/right and confirm with A; tapping a choice selects it.
   const float bh = 48, bw = 220, by = cy + 18;
-  const struct { const string* label; const char* key; float bx; u64 button; } bs[2] = {{&messageYesLabel, "{A}", x + w - 30 - 2 * bw - 16, B_A}, {&messageNoLabel, "{B}", x + w - 30 - bw, B_B}};
-  for (auto& b : bs) {
-    const bool held = touchHolding(b.bx, by, bw, bh);
-    gfx::rect(b.bx, by, bw, bh, held ? col(C_ACCENT) : col(b.button == B_A ? C_SEL : C_BG), BTN_RADIUS, 1, col(b.button == B_A ? C_ACCENT : C_LINE));
-    const string t = string(b.key) + " " + *b.label;
-    glyphText(t, b.bx + (bw - glyphTextWidth(t, 20)) / 2, by + (bh - 20 * 1.25f) / 2, 20, col(C_TEXT));
-    const u64 btn = b.button;
-    addHit(b.bx, by, bw, bh, [btn] { touchPress |= btn; });
+  const string* labels[2] = {&messageYesLabel, &messageNoLabel};
+  for (int i = 0; i < 2; ++i) {
+    const float bx = x + w - 30 - (2 - i) * bw - (1 - i) * 16;
+    const bool held = touchHolding(bx, by, bw, bh), selected = messageChoice == i;
+    gfx::rect(bx, by, bw, bh, held ? col(C_ACCENT) : col(selected ? C_SEL : C_BG), BTN_RADIUS, selected ? 2 : 1, col(selected || held ? C_ACCENT : C_LINE));
+    const string label = gfx::ellipsize(*labels[i], bw - 24, 20);
+    buttonTextMid(label, bx + (bw - gfx::textWidth(label, 20)) / 2, by, bh, 20, col(held ? C_PANEL : C_TEXT));
+    addHit(bx, by, bw, bh, [i] { messageChoice = i; touchPress |= B_A; });
   }
 }
 

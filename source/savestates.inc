@@ -32,6 +32,7 @@ static vector<StateSlot> readStateSlots(const Rom& rom) {
     if (!exists(stateFile(base, n))) continue;
     StateSlot s; s.n = n;
     if (haveTimes) if (const Json* v = j.get(std::to_string(n))) if (v->isNum()) s.t = v->n;
+    if (s.t <= 0) { struct stat st; if (stat(stateFile(base, n).c_str(), &st) == 0) s.t = (double)st.st_mtime * 1000; }
     out.push_back(s);
   }
   std::sort(out.begin(), out.end(), [](const StateSlot& a, const StateSlot& b) { return a.t > b.t; });
@@ -76,10 +77,11 @@ static void continueFrom(int slot) {
   if (running && slot) { stateSlot = slot; loadState(false, slot); }
 }
 // The rows: Continue, Start without a save state, Manage save states; managing: each state, Delete all, Back.
+static void openContinueStateSlots();
 static int stateRows() { return stateManage ? (int)stateSlots.size() + 2 : 3; }
 static void stateActivate(int row) {
   if (!stateManage) {
-    if (row == 0) continueFrom(stateSlots[statePick].n);
+    if (row == 0) openContinueStateSlots();
     else if (row == 1) continueFrom(0);
     else { stateManage = true; stateRow = 0; stateArmed = -1; }
     return;
@@ -95,9 +97,9 @@ static void stateActivate(int row) {
 }
 static void drawContinue() {
   gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, Color{0, 0, 0, 0.55f});
-  const float rowH = touchControls ? 64 : 44, padX = 20, padY = 18, winW = 860;
+  const float rowH = touchControls ? 64 : 44, padX = 20, padY = 18, winW = stateManage ? 860 : 620;
   const int rows = stateRows();
-  const float listH = rows * rowH + 12, panelH = std::max(listH, 164.0f), winH = padY * 2 + 34 + 12 + panelH;
+  const float listH = rows * rowH + 12, panelH = stateManage ? std::max(listH, 164.0f) : listH, winH = padY * 2 + 34 + 12 + panelH;
   const float x = roundf((gfx::UI_W - winW) / 2), y = roundf((gfx::UI_H - winH) / 2);
   gfx::rect(x, y, winW, winH, col(C_PANEL), 14, 1, col(C_LINE));
   addHit(0, 0, gfx::UI_W, gfx::UI_H, [] { touchPress |= B_B; });  // outside: back
@@ -105,15 +107,17 @@ static void drawContinue() {
   float cx = x + padX, cy = y + padY;
   panelHeader(cx, cy, gfx::ellipsize(displayName(stateRom.name), winW - 2 * padX - 260, 22), stateManage ? "{A}: delete   {B}: back" : "{A}: choose   {B}: back");
   cy += 34 + 12;
-  const float listW = winW - 2 * padX - 270;
+  const float listW = winW - 2 * padX - (stateManage ? 270 : 0);
   gfx::rect(cx, cy, listW, listH, col(C_BG), 10, 1, col(C_LINE));
-  const float px = cx + listW + 16, py = cy, pw = 254, ph = 143;
-  gfx::rect(px, py, pw, ph, col(C_BG), 6, 1, col(C_LINE));
-  int previewSlot = !stateManage ? stateSlots[statePick].n : stateRow < (int)stateSlots.size() ? stateSlots[stateRow].n : 0;
-  if (previewSlot) showStatePreview(stateFile(stateBaseFor(stateRom), previewSlot) + ".png");
-  else clearStatePreview();
-  if (statePreview) gfx::imageDraw(statePreview, px + 2, py + 2, pw - 4, ph - 4);
-  else { const string label = "No preview"; textMid(label, px + (pw - gfx::textWidth(label, 18)) / 2, py, ph, 18, col(C_DIM)); }
+  if (stateManage) {
+    const float px = cx + listW + 16, py = cy, pw = 254, ph = 143;
+    gfx::rect(px, py, pw, ph, col(C_BG), 6, 1, col(C_LINE));
+    const int previewSlot = stateRow < (int)stateSlots.size() ? stateSlots[stateRow].n : 0;
+    if (previewSlot) showStatePreview(stateFile(stateBaseFor(stateRom), previewSlot) + ".png");
+    else clearStatePreview();
+    if (statePreview) gfx::imageDraw(statePreview, px + 2, py + 2, pw - 4, ph - 4);
+    else { const string label = "No preview"; textMid(label, px + (pw - gfx::textWidth(label, 18)) / 2, py, ph, 18, col(C_DIM)); }
+  } else clearStatePreview();
   const float ts = touchControls ? 22 : 19;
   for (int i = 0; i < rows; i++) {
     const float rx = cx + 6, ry = cy + 6 + i * rowH, rw = listW - 12;
@@ -124,13 +128,6 @@ static void drawContinue() {
     if (!stateManage) {
       if (i == 0) {
         label = "Continue from save state"; c = col(C_ACCENT);
-        value = stateName(stateSlots[statePick]);
-        if (stateSlots.size() > 1) {  // another state: Left / Right, or the arrows
-          value = "<  " + value + "  >";
-          const float vw = glyphTextWidth(value, ts - 2);
-          addHit(rx + rw - 16 - vw - 6, ry, 40, rowH, [] { statePick = (statePick + (int)stateSlots.size() - 1) % (int)stateSlots.size(); stateRow = 0; });
-          addHit(rx + rw - 16 - 34, ry, 40, rowH, [] { statePick = (statePick + 1) % (int)stateSlots.size(); stateRow = 0; });
-        }
       } else if (i == 1) label = "Start without a save state";
       else { label = "Manage save states"; value = std::to_string(stateSlots.size()) + (stateSlots.size() == 1 ? " state" : " states"); }
     } else {
@@ -152,10 +149,110 @@ static void continueInput(bool up, bool down, u64 pressed) {
   const int rows = stateRows();
   if (up) { stateRow = (stateRow - 1 + rows) % rows; stateArmed = -1; }
   if (down) { stateRow = (stateRow + 1) % rows; stateArmed = -1; }
-  if (!stateManage && stateRow == 0 && stateSlots.size() > 1) {
-    if (pressed & B_LEFT) statePick = (statePick + (int)stateSlots.size() - 1) % (int)stateSlots.size();
-    if (pressed & B_RIGHT) statePick = (statePick + 1) % (int)stateSlots.size();
-  }
   if (pressed & B_A) stateActivate(stateRow);
   else if (pressed & B_B) { if (stateManage) { stateManage = false; stateRow = 2; stateArmed = -1; } else { clearStatePreview(); mode = "browser"; } }
+}
+
+// In-game save and load browsers. A new save uses the first available slot.
+struct StateBrowserRow { int slot; bool isNew; string label; };
+static int stateSlotPick = 0;
+static bool stateBrowserSaving = false, stateBrowserFromContinue = false;
+static vector<StateBrowserRow> stateBrowserRows;
+static vector<gfx::Image*> stateBrowserImages;
+static void clearStateBrowserImages() {
+  for (gfx::Image* img : stateBrowserImages) gfx::imageDestroy(img);
+  stateBrowserImages.clear();
+}
+static string stateBrowserPath(int n) {
+  return stateBrowserFromContinue ? stateFile(stateBaseFor(stateRom), n) : statePath(n);
+}
+static void openStateBrowser(bool saving, bool fromContinue) {
+  stateBrowserFromContinue = fromContinue; stateBrowserSaving = saving; stateBrowserRows.clear(); clearStateBrowserImages();
+  int empty = 0;
+  for (int n = 1; n <= SLOT_COUNT; ++n) {
+    if (fromContinue) {
+      for (const StateSlot& slot : stateSlots) if (slot.n == n) { stateBrowserRows.push_back({n, false, stateName(slot)}); break; }
+    } else if (exists(statePath(n))) stateBrowserRows.push_back({n, false, "Slot " + slotLabel(n)});
+    else if (!empty) empty = n;
+  }
+  if (saving && empty) stateBrowserRows.push_back({empty, true, "New save state"});
+  for (const auto& row : stateBrowserRows) {
+    gfx::Image* img = nullptr;
+    if (!row.isNew) {
+      int w = 0, h = 0, components = 0;
+      unsigned char* pixels = stbi_load((stateBrowserPath(row.slot) + ".png").c_str(), &w, &h, &components, 4);
+      if (pixels && w > 0 && h > 0 && w <= 1920 && h <= 1080) img = gfx::imageCreateSmooth(w, h, (const uint32_t*)pixels);
+      if (pixels) stbi_image_free(pixels);
+    }
+    stateBrowserImages.push_back(img);
+  }
+  stateSlotPick = saving && empty ? (int)stateBrowserRows.size() - 1 : 0;
+  {
+    double newest = -1;
+    for (int i = 0; i < (int)stateBrowserRows.size(); ++i) {
+      if (stateBrowserRows[i].isNew) continue;
+      const int n = stateBrowserRows[i].slot;
+      double t = 0;
+      if (fromContinue) { for (const StateSlot& slot : stateSlots) if (slot.n == n) { t = slot.t; break; } }
+      else { t = slotTime(n); if (t <= 0) { struct stat st; if (stat(statePath(n).c_str(), &st) == 0) t = (double)st.st_mtime * 1000; } }
+      if (t > newest) { newest = t; stateSlotPick = i; }
+    }
+  }
+  clearStatePreview(); mode = "stateslots";
+}
+static void openStateSlots(bool saving) { openStateBrowser(saving, false); }
+static void openContinueStateSlots() { openStateBrowser(false, true); }
+static void stateBrowserBack() { clearStateBrowserImages(); mode = stateBrowserFromContinue ? "continue" : "menu"; }
+static void activateStateSlot() {
+  if (stateSlotPick < 0) { stateBrowserBack(); return; }
+  if (stateBrowserRows.empty()) return;
+  const StateBrowserRow row = stateBrowserRows[stateSlotPick];
+  if (!stateBrowserSaving) {
+    clearStateBrowserImages();
+    if (stateBrowserFromContinue) { continueFrom(row.slot); return; }
+    stateSlot = row.slot; closeMenu(); loadState(false, row.slot); return;
+  }
+  if (row.isNew) { stateSlot = row.slot; clearStateBrowserImages(); saveState(); closeMenu(); return; }
+  showQuestion("Replace the save state in slot " + std::to_string(row.slot) + "?", "Replace", "Cancel",
+               [row] { stateSlot = row.slot; clearStateBrowserImages(); saveState(); closeMenu(); }, [] { mode = "stateslots"; });
+}
+static void stateSlotsInput(bool up, bool down, u64 pressed) {
+  const int count = (int)stateBrowserRows.size();
+  if (stateSlotPick < 0) {
+    if (down && count) stateSlotPick = 0;
+  } else if (count) {
+    if (up && stateSlotPick < 2) stateSlotPick = -1;
+    if ((pressed & B_LEFT) && stateSlotPick >= 0 && stateSlotPick % 2) --stateSlotPick;
+    if ((pressed & B_RIGHT) && stateSlotPick % 2 == 0 && stateSlotPick + 1 < count) ++stateSlotPick;
+    if (up && stateSlotPick >= 2) stateSlotPick -= 2;
+    if (down && stateSlotPick + 2 < count) stateSlotPick += 2;
+  }
+  if (pressed & B_A) activateStateSlot();
+  else if (pressed & B_B) stateBrowserBack();
+}
+static void drawStateSlots() {
+  gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, Color{0, 0, 0, 0.55f});
+  const float w = 850, h = 650, x = roundf((gfx::UI_W - w) / 2), y = roundf((gfx::UI_H - h) / 2);
+  gfx::rect(x, y, w, h, col(C_PANEL), 14, 1, col(C_LINE));
+  addHit(0, 0, gfx::UI_W, gfx::UI_H, [] { touchPress |= B_B; });
+  addHit(x, y, w, h, [] {});
+  panelHeader(x + 24, y + 18, stateBrowserSaving ? "Save state" : "Load state", "");
+  drawTabBack(x + 24, w - 48, y + 10, stateSlotPick < 0, [] { touchPress |= B_B; });
+  const float gap = 16, cellW = (w - 48 - gap) / 2, cellH = 264, left = x + 24, top = y + 66;
+  if (stateBrowserRows.empty()) textMid("No save states yet", left, top, 60, 20, col(C_DIM));
+  for (int i = 0; i < (int)stateBrowserRows.size(); ++i) {
+    const float cx = left + (i % 2) * (cellW + gap), cy = top + (i / 2) * (cellH + gap);
+    const bool active = i == stateSlotPick || touchHolding(cx, cy, cellW, cellH);
+    gfx::rect(cx, cy, cellW, cellH, col(active ? C_SEL : C_BG), 8, active ? 2 : 1, col(active ? C_ACCENT : C_LINE));
+    const float px = cx + 10, py = cy + 10, pw = cellW - 20, ph = 210;
+    gfx::rect(px, py, pw, ph, col(C_PANEL), 5, 1, col(C_LINE));
+    if (stateBrowserImages[i]) gfx::imageDraw(stateBrowserImages[i], px + 2, py + 2, pw - 4, ph - 4);
+    else {
+      const string label = stateBrowserRows[i].isNew ? "+" : "No preview";
+      const float size = stateBrowserRows[i].isNew ? 46 : 18;
+      textMid(label, px + (pw - gfx::textWidth(label, size)) / 2, py, ph, size, col(C_DIM));
+    }
+    textMid(gfx::ellipsize(stateBrowserRows[i].label, cellW - 24, 19), cx + 12, cy + 220, 38, 19, col(C_TEXT));
+    addHit(cx, cy, cellW, cellH, [i] { stateSlotPick = i; touchPress |= B_A; });
+  }
 }

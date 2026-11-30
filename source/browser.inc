@@ -19,7 +19,7 @@ static void drawBrowser() {
   string empty;
   if (roms.empty() && !searchQuery.empty()) {
     empty = string(listView == 1 ? "No favourites" : listView == 2 ? "No recently played games" : "No games") + " match \"" + searchQuery + "\".\n\n" +
-            "Clear the search with the \u00d7 in the search field, or press + to search for something else.";
+            "Clear the search with the \u00d7 in the search field, or press X to search for something else.";
   } else if (roms.empty()) {
     if (listView == 1) empty = "No favourites yet.\n\nHighlight a game in All or Recent and press - (or use the Favourite button).";
     else if (listView == 2) empty = "No recently played games yet.";
@@ -279,9 +279,9 @@ static void drawBrowser() {
   const vector<Legend> legends = {
       {"{A}", "Play", [] { if (selected < (int)roms.size()) pressFooter(0); }, false},
       {"-", "Favourite", [] { if (selected < (int)roms.size()) pressFooter(1); }, false},
-      {"+", "Search", [] { pressFooter(2); }, false},
+      {"+", "Settings", [] { pressFooter(3); }, false},
+      {"{X}", "Search", [] { pressFooter(2); }, false},
       {"{Y}", "Refresh", [] { pressFooter(4); }, false},
-      {"{X}", "Settings", [] { pressFooter(3); }, false},
       {"LS", "Sort", [] { pressFooter(7); }, false},
       {"RS", "View", [] { pressFooter(9); }, false},
       {"{B}", exitArmed ? "Confirm exit" : "Exit", [] { pressFooter(5); }, exitArmed != 0}};
