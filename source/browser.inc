@@ -56,7 +56,7 @@ static void drawBrowser() {
     }
     const float clearW = searching ? 52 : 0;  // the x: a 30 circle, 14 in from the field's right edge (clear of its rounded corner)
     const string shown = searching ? searchQuery : "Search games";
-    textMid(gfx::ellipsize(shown, searchW - 22 - clearW - 16, BUB), hx + 18, cy, tabH(), BUB, col(searching ? C_TEXT : C_DIM));
+    buttonTextMid(gfx::ellipsize(shown, searchW - 22 - clearW - 16, BUB), hx + 18, cy, tabH(), BUB, col(searching ? C_TEXT : C_DIM));
     addHit(hx, cy - 4, searchW - clearW, tabH() + 8, [] { pressFooter(6); });
     if (searching) {  // clear
       const float bx = hx + searchW - clearW;
@@ -72,7 +72,7 @@ static void drawBrowser() {
       const bool focus = focusArea == "tabs" && headIndex == (int)LIST_VIEWS.size() + 2, lit = (footFlash == 7 && nowMs() < footFlashUntil) || touchHolding(hx, cy - 4, sortW, tabH() + 8);
       gfx::rect(hx, cy, sortW, tabH(), lit ? col(C_ACCENT, 0.35f) : focus ? col(C_SEL) : Color{0, 0, 0, 0}, BTN_RADIUS, focus || lit ? 2 : 1, col(focus || lit ? C_ACCENT : C_LINE));
     }
-    textMid(sortT, hx + (sortW - gfx::textWidth(sortT, BUB)) / 2, cy, tabH(), BUB, col(C_DIM));
+    buttonTextMid(sortT, hx + (sortW - gfx::textWidth(sortT, BUB)) / 2, cy, tabH(), BUB, col(C_DIM));
     addHit(hx, cy - 4, sortW, tabH() + 8, [] { pressFooter(7); });
   }
   cy += tabRowH() + 10;

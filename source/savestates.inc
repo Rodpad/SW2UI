@@ -11,6 +11,18 @@ static int stateRow = 0, statePick = 0;  // the highlighted row; which state Con
 static bool stateManage = false;      // the list of states to delete
 static int stateArmed = -1;           // a delete row pressed once (press again to delete)
 static string stateFile(const string& base, int n) { return base + (n == 1 ? ".state" : ".state" + std::to_string(n)); }
+static gfx::Image* statePreview = nullptr;
+static string statePreviewPath;
+static void clearStatePreview() { gfx::imageDestroy(statePreview); statePreview = nullptr; statePreviewPath.clear(); }
+static void showStatePreview(const string& path) {
+  if (path == statePreviewPath) return;
+  clearStatePreview(); statePreviewPath = path;
+  int w = 0, h = 0, n = 0;
+  unsigned char* pixels = stbi_load(path.c_str(), &w, &h, &n, 4);
+  if (pixels && w > 0 && h > 0 && w <= 1920 && h <= 1080)
+    statePreview = gfx::imageCreateSmooth(w, h, (const uint32_t*)pixels);
+  if (pixels) stbi_image_free(pixels);
+}
 static vector<StateSlot> readStateSlots(const Rom& rom) {
   vector<StateSlot> out;
   const string base = stateBaseFor(rom);
@@ -42,6 +54,7 @@ static void deleteStates(const Rom& rom, int n) {  // one slot, or every one (n 
   for (int k = 1; k <= SLOT_COUNT; k++) {
     if (n && k != n) continue;
     remove(stateFile(base, k).c_str());
+    remove((stateFile(base, k) + ".png").c_str());
     if (haveTimes) { auto& o = j.o; o.erase(std::remove_if(o.begin(), o.end(), [k](const std::pair<string, Json>& p) { return p.first == std::to_string(k); }), o.end()); }
   }
   if (!n) remove((base + ".slots.json").c_str());
@@ -49,6 +62,7 @@ static void deleteStates(const Rom& rom, int n) {  // one slot, or every one (n 
 }
 // Play: asks first when the game has save states (and Auto-load save state is off).
 static void playGame(const Rom& rom) {
+  clearStatePreview();
   vector<StateSlot> slots = autoLoadState ? vector<StateSlot>() : readStateSlots(rom);
   if (slots.empty()) { startGame(rom); return; }
   stateRom = rom; stateSlots = slots; stateRow = 0; statePick = 0; stateManage = false; stateArmed = -1;
@@ -56,6 +70,7 @@ static void playGame(const Rom& rom) {
 }
 static void continueFrom(int slot) {
   const Rom rom = stateRom;
+  clearStatePreview();
   mode = "browser";
   startGame(rom);
   if (running && slot) { stateSlot = slot; loadState(false, slot); }
@@ -75,14 +90,14 @@ static void stateActivate(int row) {
   if (row == n) { deleteStates(stateRom, 0); showToast("All save states deleted"); }
   else { deleteStates(stateRom, stateSlots[row].n); showToast("Slot " + std::to_string(stateSlots[row].n) + " deleted"); }
   stateSlots = readStateSlots(stateRom); stateArmed = -1; statePick = 0;
-  if (stateSlots.empty()) { mode = "browser"; return; }  // (none left: Play starts the game straight away)
+  if (stateSlots.empty()) { clearStatePreview(); mode = "browser"; return; }  // (none left: Play starts the game straight away)
   stateRow = std::min(stateRow, stateRows() - 1);
 }
 static void drawContinue() {
   gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, Color{0, 0, 0, 0.55f});
   const float rowH = touchControls ? 64 : 44, padX = 20, padY = 18, winW = 860;
   const int rows = stateRows();
-  const float listH = rows * rowH + 12, winH = padY * 2 + 34 + 12 + listH;
+  const float listH = rows * rowH + 12, panelH = std::max(listH, 164.0f), winH = padY * 2 + 34 + 12 + panelH;
   const float x = roundf((gfx::UI_W - winW) / 2), y = roundf((gfx::UI_H - winH) / 2);
   gfx::rect(x, y, winW, winH, col(C_PANEL), 14, 1, col(C_LINE));
   addHit(0, 0, gfx::UI_W, gfx::UI_H, [] { touchPress |= B_B; });  // outside: back
@@ -90,8 +105,15 @@ static void drawContinue() {
   float cx = x + padX, cy = y + padY;
   panelHeader(cx, cy, gfx::ellipsize(displayName(stateRom.name), winW - 2 * padX - 260, 22), stateManage ? "{A}: delete   {B}: back" : "{A}: choose   {B}: back");
   cy += 34 + 12;
-  const float listW = winW - 2 * padX;
+  const float listW = winW - 2 * padX - 270;
   gfx::rect(cx, cy, listW, listH, col(C_BG), 10, 1, col(C_LINE));
+  const float px = cx + listW + 16, py = cy, pw = 254, ph = 143;
+  gfx::rect(px, py, pw, ph, col(C_BG), 6, 1, col(C_LINE));
+  int previewSlot = !stateManage ? stateSlots[statePick].n : stateRow < (int)stateSlots.size() ? stateSlots[stateRow].n : 0;
+  if (previewSlot) showStatePreview(stateFile(stateBaseFor(stateRom), previewSlot) + ".png");
+  else clearStatePreview();
+  if (statePreview) gfx::imageDraw(statePreview, px + 2, py + 2, pw - 4, ph - 4);
+  else { const string label = "No preview"; textMid(label, px + (pw - gfx::textWidth(label, 18)) / 2, py, ph, 18, col(C_DIM)); }
   const float ts = touchControls ? 22 : 19;
   for (int i = 0; i < rows; i++) {
     const float rx = cx + 6, ry = cy + 6 + i * rowH, rw = listW - 12;
@@ -117,7 +139,8 @@ static void drawContinue() {
       else if (i == n) { label = "Delete all save states"; value = stateArmed == i ? "Press {A} again to delete all" : ""; danger = true; }
       else label = "Back";
     }
-    textMid(gfx::ellipsize(label, rw * 0.55f, ts), rx + 16, ry, rowH, ts, danger && stateArmed == i ? col(C_ACCENT) : c, i == 0 && !stateManage ? gfx::BOLD : gfx::REGULAR);
+    const float valueWidth = value.empty() ? 0 : glyphTextWidth(value, ts - 2) + 16;
+    textMid(gfx::ellipsize(label, std::max(0.0f, rw - 32 - valueWidth), ts), rx + 16, ry, rowH, ts, danger && stateArmed == i ? col(C_ACCENT) : c, i == 0 && !stateManage ? gfx::BOLD : gfx::REGULAR);
     if (!value.empty()) {
       const float vw = glyphTextWidth(value, ts - 2);
       glyphText(value, rx + rw - 16 - vw, ry + (rowH - (ts - 2) * 1.25f) / 2, ts - 2, col(stateArmed == i ? C_ACCENT : C_DIM));
@@ -134,5 +157,5 @@ static void continueInput(bool up, bool down, u64 pressed) {
     if (pressed & B_RIGHT) statePick = (statePick + 1) % (int)stateSlots.size();
   }
   if (pressed & B_A) stateActivate(stateRow);
-  else if (pressed & B_B) { if (stateManage) { stateManage = false; stateRow = 2; stateArmed = -1; } else mode = "browser"; }
+  else if (pressed & B_B) { if (stateManage) { stateManage = false; stateRow = 2; stateArmed = -1; } else { clearStatePreview(); mode = "browser"; } }
 }

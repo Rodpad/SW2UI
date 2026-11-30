@@ -32,6 +32,7 @@ bool acquireWindow();   // take it back
 bool windowHeld();
 int generation();        // changes when GL was built again (pictures need their CRT set-up again)
 bool screenshot(const char* path);
+bool screenshotThumbnail(const char* path);
 double gpuMs();             // GPU time per frame (smoothed), -1 if unknown
 bool gpuTimerAvailable();  // the frame drawn so far, as PNG
 void setHighRefresh(bool on);
@@ -55,6 +56,7 @@ extern bool squareCorners;
 // font's wght (0: as it is); nullptr: the usual fonts. setFontScale: every regular / bold text's size, and whether a
 // pixel font keeps to whole multiples of its grid.
 bool setUiFont(const char* regular, const char* bold, int regularWeight, int boldWeight);
+bool loadFallbackFont(const char* path);
 void setFontScale(float scale, bool snap);  // a theme's square corners (circles and pill shapes stay round)
 // A soft shadow behind all text, 1 screen pixel down and right (on by default): easier to read on any background.
 extern bool textShadow;
@@ -86,6 +88,8 @@ void pictureUpload(Picture* p, const uint32_t* rgba, int w, int h, int pitch);
 void pictureUploadFull(Picture* p, const uint32_t* rgba);
 #endif
 void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh, float dim = 1.0f);
+// Draw the same frame without shaders, signal simulation or picture effects.
+void pictureDrawClean(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh);
 // CRT overlay strips: per screen row / column darkening (0..255), length dh / dw.
 void pictureSetCrt(Picture* p, const uint8_t* rowAlpha, int rows, const uint8_t* colAlpha, int cols);
 // Rounded corners (radius and edge softness in screen px; radius 0 = off),

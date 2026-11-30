@@ -115,18 +115,21 @@ static std::vector<uint8_t> fontData[3];
 // factor. A pixel font (its outlines on a grid) is drawn without smoothing and, with pixel-perfect on, at whole
 // multiples of its grid. A character the test font lacks comes from the usual font.
 static FT_Face altFaces[2] = {NULL, NULL};
+static FT_Face fallbackFace = NULL;
+static std::vector<uint8_t> fallbackData;
 static std::vector<uint8_t> altData[2];
 static int altGridPx = 0;  // a pixel font: px per em at which one of its pixels is one screen pixel (0: not one)
 float fontScale = 1;
 bool fontSnap = true;
 static FT_Face faceFor(int font, uint32_t cp, int& slot) {  // slot: 0-2 the usual fonts, 3-4 the test font's
   if (font < 2 && altFaces[font] && (cp == 0 || FT_Get_Char_Index(altFaces[font], cp))) { slot = font + 3; return altFaces[font]; }
+  if (fallbackFace && cp && !FT_Get_Char_Index(faces[font], cp) && FT_Get_Char_Index(fallbackFace, cp)) { slot = 5; return fallbackFace; }
   slot = font; return faces[font];
 }
 static int sizePx(int slot, int px) {
   if (slot == 2) return px;  // (MONO: as asked)
   int p = (int)(px * fontScale + 0.5f);
-  if (slot >= 3 && altGridPx > 0 && fontSnap) p = std::max(altGridPx, (int)((float)p / altGridPx + 0.5f) * altGridPx);
+  if (slot >= 3 && slot <= 4 && altGridPx > 0 && fontSnap) p = std::max(altGridPx, (int)((float)p / altGridPx + 0.5f) * altGridPx);
   return p;
 }
 static GLuint atlas = 0;
@@ -156,7 +159,7 @@ static const Glyph& glyph(int font, int px, uint32_t cp) {
     int s0; FT_Set_Transform(faceFor(font, cp, s0), italic ? &shear : nullptr, nullptr);
   }
   int slot; FT_Face const tf = faceFor(font, cp, slot); const int spx = sizePx(slot, px);
-  const bool mono = slot >= 3 && altGridPx > 0;  // (a pixel font: crisp)
+  const bool mono = slot >= 3 && slot <= 4 && altGridPx > 0;  // (a pixel font: crisp)
   Glyph g = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   if (windowReleased) {  // no GL: measure only, and keep it out of the atlas cache
     static Glyph m; m = g;
@@ -568,6 +571,14 @@ void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int s
   quad((float)x, (float)y, (float)dw, (float)dh, 0, 0, 1, 1);
   glEnable(GL_BLEND);
 }
+void pictureDrawClean(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh) {
+  if (!p) return;
+  Picture clean = *p;
+  clean.shader = 0; clean.signal = 0; clean.crt = false;
+  clean.cornerR = 0; clean.cornerSoft = 1; clean.vigStrength = 0; clean.curve = 0;
+  clean.boost = 1; clean.beamN = 1; clean.beamSub = 0;
+  pictureDraw(&clean, x, y, dw, dh, sx, sy, sw, sh);
+}
 void pictureSetShader(Picture* p, int shader) { p->shader = shader; }
 void pictureSetBoost(Picture* p, float exponent) { p->boost = exponent; }
 void pictureSetBeam(Picture* p, int subframes, int current) { p->beamN = (float)subframes; p->beamSub = (float)current; }
@@ -898,6 +909,13 @@ bool setUiFont(const char* regular, const char* bold, int regularWeight, int bol
   return true;
 }
 void setFontScale(float scale, bool snap) { if (scale != fontScale || snap != fontSnap) { fontScale = scale; fontSnap = snap; clearGlyphs(); } }
+bool loadFallbackFont(const char* path) {
+  if (fallbackFace) return true;
+  if (!ft || !readFile(path, fallbackData) || FT_New_Memory_Face(ft, fallbackData.data(), (FT_Long)fallbackData.size(), 0, &fallbackFace)) {
+    fallbackData.clear(); fallbackFace = NULL; return false;
+  }
+  clearGlyphs(); return true;
+}
 
 bool init(std::string& error) {
   if (!initEGL(error) || !initGL(error)) return false;
@@ -937,6 +955,7 @@ static bool initGL(std::string& error) {
 void shutdown() {
   for (int i = 0; i < 3; i++) if (faces[i]) FT_Done_Face(faces[i]);
   for (int i = 0; i < 2; i++) if (altFaces[i]) FT_Done_Face(altFaces[i]);
+  if (fallbackFace) { FT_Done_Face(fallbackFace); fallbackFace = NULL; fallbackData.clear(); }
   if (ft) FT_Done_FreeType(ft);
   if (display != EGL_NO_DISPLAY) {
     eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -1002,6 +1021,24 @@ bool screenshot(const char* path) {
   png_image img; memset(&img, 0, sizeof img);
   img.version = PNG_IMAGE_VERSION; img.width = SCREEN_W; img.height = SCREEN_H; img.format = PNG_FORMAT_RGBA;
   return png_image_write_to_file(&img, path, 0, flip.data(), SCREEN_W * 4, NULL) != 0;
+}
+// Called only after saving a state, while the game picture is on the back buffer.
+bool screenshotThumbnail(const char* path) {
+  if (windowReleased) return false;
+  constexpr int W = 320, H = 180;
+  std::vector<uint8_t> pixels((size_t)SCREEN_W * SCREEN_H * 4), thumb((size_t)W * H * 4);
+  glGetError();  // Discard a prior drawing error before checking the read itself.
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(0, 0, SCREEN_W, SCREEN_H, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+  if (glGetError() != GL_NO_ERROR) return false;
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+    const size_t src = ((size_t)(SCREEN_H - 1 - (y * SCREEN_H / H)) * SCREEN_W + x * SCREEN_W / W) * 4;
+    const size_t dst = ((size_t)y * W + x) * 4;
+    memcpy(&thumb[dst], &pixels[src], 3); thumb[dst + 3] = 255;
+  }
+  png_image img; memset(&img, 0, sizeof img);
+  img.version = PNG_IMAGE_VERSION; img.width = W; img.height = H; img.format = PNG_FORMAT_RGBA;
+  return png_image_write_to_file(&img, path, 0, thumb.data(), W * 4, NULL) != 0;
 }
 void endFrame(int queueMode) {
   frameCounter += 1;
