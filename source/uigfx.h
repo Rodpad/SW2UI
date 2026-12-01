@@ -107,6 +107,12 @@ void pictureSetBeam(Picture* p, int subframes, int current); // CRT beam simulat
 // Picture rows per console line, for shaders that draw the console's scanlines (SW2PS2 at 2x/4x internal
 // resolution draws more rows than the PS2 sent lines); 1 = one row per line (the default).
 void pictureSetUpscale(Picture* p, float rowsPerLine);
+#ifndef SW2_NES_PICTURE
+// Anti-aliasing on the frame before the picture shader: 0 off, 1 SMAA (when the app's romfs has
+// shaders/smaa/: SMAA.hlsl, passes.glsl, area.bin, search.bin; loaded by loadShaders).
+bool smaaAvailable();
+void pictureSetAa(Picture* p, int mode);
+#endif
 #ifdef SW2_NES_PICTURE
 // NTSC signal: 0 RGB, 1 composite, 2 composite with dot crawl, 3 S-Video.
 // decode = hue, saturation, brightness, contrast (as the palettes).

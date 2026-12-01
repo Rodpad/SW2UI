@@ -388,6 +388,12 @@ struct Picture {
 #endif
   float boost, beamN, beamSub;
   float upscale;  // picture rows per console line (SW2PS2 internal resolution); 1 = the same
+#ifndef SW2_NES_PICTURE
+  // SMAA (pictureSetAa): the frame is anti-aliased into aaOut before the picture shader reads it.
+  // Targets at the frame's size, made when first needed and again when the frame size changes.
+  int aa, aaW, aaH;
+  GLuint aaColor, aaEdges, aaBlend, aaOut, aaRead, aaFbo[4];  // aaFbo: colour copy, edges, weights, result
+#endif
 };
 static GLuint ntscProg = 0;
 static GLint nScreen, nColors, nInSize, nFrame, nDotCrawl, nLumaWin, nChromaWin, nSvideo, nDecode, nGamma;
@@ -409,6 +415,10 @@ static void pictureAllocGL(Picture* p) {
   p->rows = makeTexture(GL_NEAREST);
   p->cols = makeTexture(GL_NEAREST);
   p->colorTex = p->ntscTex = p->fbo = 0; p->crt = false; p->crtRows = p->crtCols = 0; p->signal = 0;
+#ifndef SW2_NES_PICTURE
+  p->aaW = p->aaH = 0; p->aaColor = p->aaEdges = p->aaBlend = p->aaOut = p->aaRead = 0;  // (the old GL objects went with GL)
+  for (GLuint& f : p->aaFbo) f = 0;
+#endif
 }
 Picture* pictureCreate(int w, int h) {
   Picture* p = new Picture();
@@ -420,6 +430,8 @@ Picture* pictureCreate(int w, int h) {
   p->signal = 0; p->colorTex = p->ntscTex = p->fbo = 0; p->gammaOut = 1; p->emuFrame = 0; p->boost = 1; p->beamN = 1; p->beamSub = 0; p->upscale = 1;
 #else
   p->fw = w; p->fh = h; p->signal = 0; p->colorTex = p->ntscTex = p->fbo = 0; p->gammaOut = 1; p->emuFrame = 0; p->boost = 1; p->beamN = 1; p->beamSub = 0; p->upscale = 1;
+  p->aa = 0; p->aaW = p->aaH = 0; p->aaColor = p->aaEdges = p->aaBlend = p->aaOut = p->aaRead = 0;
+  for (GLuint& f : p->aaFbo) f = 0;
 #endif
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
   p->rows = makeTexture(GL_NEAREST);
@@ -497,6 +509,91 @@ void pictureSetCrt(Picture* p, const uint8_t* rowAlpha, int rows, const uint8_t*
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   p->crtRows = rows; p->crtCols = cols;
 }
+#ifndef SW2_NES_PICTURE
+/* SMAA (Jimenez et al., https://github.com/iryoku/smaa, MIT) on the frame: luma edge detection, blending
+   weights, neighbourhood blending, preset High. The app's romfs holds shaders/smaa/SMAA.hlsl, passes.glsl and
+   the area / search lookup textures (area.bin RG8 160x560, search.bin R8 64x16); without them, no SMAA. */
+static GLuint smaaProg[3] = {0, 0, 0}, smaaArea = 0, smaaSearch = 0;
+static GLint smaaScreen[3], smaaMetrics[3], smaaTex[3][3];
+static void loadSmaa(std::string& log) {
+  smaaProg[0] = smaaProg[1] = smaaProg[2] = 0;
+  std::vector<uint8_t> lib, passes, area, search;
+  if (!readFile("romfs:/shaders/smaa/SMAA.hlsl", lib) || !readFile("romfs:/shaders/smaa/passes.glsl", passes) ||
+      !readFile("romfs:/shaders/smaa/area.bin", area) || !readFile("romfs:/shaders/smaa/search.bin", search)) return;  // not in this app
+  if (area.size() != 160 * 560 * 2 || search.size() != 64 * 16) { log += "smaa: lookup textures have the wrong size; "; return; }
+  const std::string body = std::string(lib.begin(), lib.end()) + "\n" + std::string(passes.begin(), passes.end());
+  for (int i = 0; i < 3; i++) {
+    const std::string head = "#version 300 es\nprecision highp float;\nprecision highp int;\n#define SMAA_GLSL_3\n#define SMAA_PRESET_HIGH\n"
+                             "uniform vec4 rtMetrics;\n#define SMAA_RT_METRICS rtMetrics\n#define SMAA_PASS " + std::to_string(i + 1) + "\n";
+    const std::string vs = head + "#define SMAA_INCLUDE_VS 1\n#define SMAA_INCLUDE_PS 0\n#define SMAA_STAGE_VS 1\n" + body;
+    const std::string fs = head + "#define SMAA_INCLUDE_VS 0\n#define SMAA_INCLUDE_PS 1\n" + body;
+    std::string err;
+    GLuint pr = program(vs.c_str(), fs.c_str(), err);
+    if (!err.empty()) { log += "smaa pass " + std::to_string(i + 1) + ": " + err.substr(0, 300) + "; "; glDeleteProgram(pr); smaaProg[0] = smaaProg[1] = smaaProg[2] = 0; return; }
+    smaaProg[i] = pr;
+    smaaScreen[i] = glGetUniformLocation(pr, "screen"); smaaMetrics[i] = glGetUniformLocation(pr, "rtMetrics");
+    for (int t = 0; t < 3; t++) smaaTex[i][t] = glGetUniformLocation(pr, ("tex" + std::to_string(t)).c_str());
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  smaaArea = makeTexture(GL_LINEAR);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, 160, 560, 0, GL_RG, GL_UNSIGNED_BYTE, area.data());
+  smaaSearch = makeTexture(GL_LINEAR);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 64, 16, 0, GL_RED, GL_UNSIGNED_BYTE, search.data());
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+}
+bool smaaAvailable() { return smaaProg[2] != 0; }
+void pictureSetAa(Picture* p, int mode) { p->aa = mode; }
+static void smaaFreeTargets(Picture* p) {
+  GLuint t[4] = {p->aaColor, p->aaEdges, p->aaBlend, p->aaOut};
+  for (GLuint x : t) if (x) glDeleteTextures(1, &x);
+  for (GLuint& f : p->aaFbo) if (f) { glDeleteFramebuffers(1, &f); f = 0; }
+  if (p->aaRead) glDeleteFramebuffers(1, &p->aaRead);
+  p->aaColor = p->aaEdges = p->aaBlend = p->aaOut = p->aaRead = 0; p->aaW = p->aaH = 0;
+}
+static bool smaaTargets(Picture* p) {
+  if (p->aaOut && p->aaW == p->fw && p->aaH == p->fh) return true;
+  smaaFreeTargets(p);
+  GLuint* tex[4] = {&p->aaColor, &p->aaEdges, &p->aaBlend, &p->aaOut};
+  for (int i = 0; i < 4; i++) {
+    *tex[i] = makeTexture(GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p->fw, p->fh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &p->aaFbo[i]); glBindFramebuffer(GL_FRAMEBUFFER, p->aaFbo[i]);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex[i], 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { glBindFramebuffer(GL_FRAMEBUFFER, 0); smaaFreeTargets(p); return false; }
+  }
+  glGenFramebuffers(1, &p->aaRead); glBindFramebuffer(GL_FRAMEBUFFER, p->aaRead);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p->tex, 0);
+  const bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (!ok) { smaaFreeTargets(p); return false; }
+  p->aaW = p->fw; p->aaH = p->fh;
+  return true;
+}
+// Runs SMAA on the current frame; true when aaOut holds the result.
+static bool smaaRun(Picture* p) {
+  if (!smaaProg[2] || !smaaTargets(p)) return false;
+  const int w = p->fw, h = p->fh;
+  glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, p->aaRead); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, p->aaFbo[0]);
+  glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);  // the frame alone, at its size
+  glViewport(0, 0, w, h);
+  glClearColor(0, 0, 0, 0);
+  const GLuint inputs[3][3] = {{p->aaColor, 0, 0}, {p->aaEdges, smaaArea, smaaSearch}, {p->aaColor, p->aaBlend, 0}};
+  for (int i = 0; i < 3; i++) {
+    glBindFramebuffer(GL_FRAMEBUFFER, p->aaFbo[i + 1]);
+    if (i < 2) glClear(GL_COLOR_BUFFER_BIT);  // edges and weights must start empty (edge detection discards)
+    glUseProgram(smaaProg[i]);
+    glUniform2f(smaaScreen[i], (float)w, (float)h);
+    glUniform4f(smaaMetrics[i], 1.0f / w, 1.0f / h, (float)w, (float)h);
+    for (int t = 0; t < 3; t++) if (inputs[i][t]) { glActiveTexture(GL_TEXTURE0 + t); glBindTexture(GL_TEXTURE_2D, inputs[i][t]); glUniform1i(smaaTex[i][t], t); }
+    quad(0, 0, (float)w, (float)h, 0, 0, 1, 1);
+  }
+  glActiveTexture(GL_TEXTURE0);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, SCREEN_W, SCREEN_H);
+  return true;
+}
+#endif
 void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh, float dim) {
   if (windowReleased) return;
   int idx = p->shader >= 0 && p->shader < progCount && progs[p->shader].prog ? p->shader : 0;
@@ -541,13 +638,20 @@ void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int s
   int cx = ntsc ? 3 : 1;
 #else
   float cx = ntsc ? (float)NTSC_W / p->fw : 1.0f;  // NTSC texture columns per source pixel
+  // SMAA: the shader reads the anti-aliased frame (a texture of the frame's own size) instead.
+  const bool aa = !ntsc && p->aa == 1 && smaaRun(p);
+  GLuint srcTex = aa ? p->aaOut : p->tex;
+  const float texW = aa ? (float)p->fw : (float)p->w, texH = aa ? (float)p->fh : (float)p->h;
 #endif
   glUseProgram(g.prog);
   glUniform2f(g.screen, SCREEN_W, SCREEN_H);
-  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, ntsc ? p->ntscTex : p->tex); glUniform1i(g.tex, 0);
+#ifdef SW2_NES_PICTURE
+  GLuint srcTex = p->tex;
+#endif
+  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, ntsc ? p->ntscTex : srcTex); glUniform1i(g.tex, 0);
   glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, p->rows); glUniform1i(g.rows, 1);
   glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, p->cols); glUniform1i(g.cols, 2);
-  glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, p->tex); glUniform1i(g.rgbTex, 3);
+  glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, srcTex); glUniform1i(g.rgbTex, 3);
   glActiveTexture(GL_TEXTURE0);
   glUniform2f(g.nesOff, (float)sx, (float)sy);
   glUniform2f(g.nesSrc, (float)sw, (float)sh);
@@ -559,7 +663,7 @@ void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int s
 #ifdef SW2_NES_PICTURE
   glUniform2f(g.texSize, (float)(p->w * cx), (float)p->h);
 #else
-  glUniform2f(g.texSize, ntsc ? (float)NTSC_W : (float)p->w, (float)p->h);
+  glUniform2f(g.texSize, ntsc ? (float)NTSC_W : texW, ntsc ? (float)p->h : texH);
 #endif
   glUniform2f(g.srcOff, (float)(sx * cx), (float)sy);
   glUniform2f(g.src, (float)(sw * cx), (float)sh);
@@ -579,6 +683,9 @@ void pictureDrawClean(Picture* p, int x, int y, int dw, int dh, int sx, int sy, 
   clean.shader = 0; clean.signal = 0; clean.crt = false;
   clean.cornerR = 0; clean.cornerSoft = 1; clean.vigStrength = 0; clean.curve = 0;
   clean.boost = 1; clean.beamN = 1; clean.beamSub = 0; clean.upscale = 1;
+#ifndef SW2_NES_PICTURE
+  clean.aa = 0;
+#endif
   pictureDraw(&clean, x, y, dw, dh, sx, sy, sw, sh);
 }
 void pictureSetShader(Picture* p, int shader) { p->shader = shader; }
@@ -636,6 +743,7 @@ int loadShaders(const std::vector<std::string>& files, std::string& log) {
 #else
     } else { log += "ntsc_rgb.glsl: " + err.substr(0, 300) + "; "; glDeleteProgram(pr); }
   } else log += "ntsc_rgb.glsl: missing; ";
+  loadSmaa(log);
 #endif
   return ok;
 }
@@ -1073,6 +1181,9 @@ void releaseWindow() {
   display = EGL_NO_DISPLAY; context = EGL_NO_CONTEXT; surface = EGL_NO_SURFACE;
   atlas = 0; glyphs.clear(); shelfX = shelfY = shelfH = 0;
   rectProg = texProg = ntscProg = 0; vao = vbo = 0; progCount = 0;
+#ifndef SW2_NES_PICTURE
+  smaaProg[0] = smaaProg[1] = smaaProg[2] = 0; smaaArea = smaaSearch = 0;
+#endif
   timerOk = false; qOpen = false; for (int i = 0; i < NQ; i++) qActive[i] = false; qHead = 0; gpuEma = -1;
   windowReleased = true;
 }
