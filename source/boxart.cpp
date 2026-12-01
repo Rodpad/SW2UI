@@ -152,7 +152,12 @@ std::string discSerial(const std::string& path0) {
     const size_t sl = path.rfind('/');
     path = (sl == std::string::npos ? std::string() : path.substr(0, sl + 1)) + file;
     if (ext == ".m3u") return discSerial(path);
-  } else if (ext != ".iso" && ext != ".bin" && ext != ".img") return "";
+  } else if (ext != ".iso" && ext != ".bin" && ext != ".img") {
+    const std::string l = lower(path);
+    if (l.find(".iso.") == std::string::npos || ext.size() < 2 || ext.size() > 4 || ext.find_first_not_of("0123456789", 1) != std::string::npos) return "";
+  }
+  struct stat st;
+  if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) path += "/00";
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return "";
   // sector size and where a sector's 2048 data bytes start: plain ISO, or raw (mode 2 form 1 / mode 1)
