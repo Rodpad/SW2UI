@@ -104,6 +104,9 @@ int loadShaders(const std::vector<std::string>& files, std::string& log);
 void pictureSetShader(Picture* p, int shader);
 void pictureSetBoost(Picture* p, float exponent);            // 1 = off
 void pictureSetBeam(Picture* p, int subframes, int current); // CRT beam simulation; 1 subframe = off
+// Picture rows per console line, for shaders that draw the console's scanlines (SW2PS2 at 2x/4x internal
+// resolution draws more rows than the PS2 sent lines); 1 = one row per line (the default).
+void pictureSetUpscale(Picture* p, float rowsPerLine);
 #ifdef SW2_NES_PICTURE
 // NTSC signal: 0 RGB, 1 composite, 2 composite with dot crawl, 3 S-Video.
 // decode = hue, saturation, brightness, contrast (as the palettes).

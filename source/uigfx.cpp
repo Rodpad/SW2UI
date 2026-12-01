@@ -52,7 +52,7 @@ static void timerInit(); static void timerBegin(); static void timerEnd();  // G
 static GLint rRect, rRadius, rBorder, rFill, rBorderColor, rScreen;
 static GLint tScreen, tTex, tMode, tColor;
 // Picture shaders (romfs:/shaders/prelude.glsl + one file each).
-struct PicProg { GLuint prog; GLint screen, tex, rows, cols, origin, size, texSize, srcOff, src, crt, dim, corner, vignette, curve, frameCount, rgbTex, nesOff, nesSrc, boost, beam; };
+struct PicProg { GLuint prog; GLint screen, tex, rows, cols, origin, size, texSize, srcOff, src, crt, dim, corner, vignette, curve, frameCount, rgbTex, nesOff, nesSrc, boost, beam, upscale; };
 enum { MAX_SHADERS = 24 };
 static PicProg progs[MAX_SHADERS];
 static int progCount = 0;
@@ -387,6 +387,7 @@ struct Picture {
   int fw, fh;  // size of the current frame within the texture
 #endif
   float boost, beamN, beamSub;
+  float upscale;  // picture rows per console line (SW2PS2 internal resolution); 1 = the same
 };
 static GLuint ntscProg = 0;
 static GLint nScreen, nColors, nInSize, nFrame, nDotCrawl, nLumaWin, nChromaWin, nSvideo, nDecode, nGamma;
@@ -416,9 +417,9 @@ Picture* pictureCreate(int w, int h) {
   p->cornerR = 0; p->cornerSoft = 1; p->vigStrength = 0; p->vigStart = 0.5f; p->curve = 0; p->shader = 0;
   p->tex = makeTexture(GL_LINEAR);  // shaders read exact texels with texelFetch, bilinear with texture()
 #ifdef SW2_NES_PICTURE
-  p->signal = 0; p->colorTex = p->ntscTex = p->fbo = 0; p->gammaOut = 1; p->emuFrame = 0; p->boost = 1; p->beamN = 1; p->beamSub = 0;
+  p->signal = 0; p->colorTex = p->ntscTex = p->fbo = 0; p->gammaOut = 1; p->emuFrame = 0; p->boost = 1; p->beamN = 1; p->beamSub = 0; p->upscale = 1;
 #else
-  p->fw = w; p->fh = h; p->signal = 0; p->colorTex = p->ntscTex = p->fbo = 0; p->gammaOut = 1; p->emuFrame = 0; p->boost = 1; p->beamN = 1; p->beamSub = 0;
+  p->fw = w; p->fh = h; p->signal = 0; p->colorTex = p->ntscTex = p->fbo = 0; p->gammaOut = 1; p->emuFrame = 0; p->boost = 1; p->beamN = 1; p->beamSub = 0; p->upscale = 1;
 #endif
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
   p->rows = makeTexture(GL_NEAREST);
@@ -552,6 +553,7 @@ void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int s
   glUniform2f(g.nesSrc, (float)sw, (float)sh);
   glUniform1f(g.boost, p->boost);
   glUniform2f(g.beam, p->beamN, p->beamSub);
+  glUniform1f(g.upscale, p->upscale);  // (no such uniform in a prelude without it: ignored)
   glUniform2f(g.origin, (float)x, (float)y);
   glUniform2f(g.size, (float)dw, (float)dh);
 #ifdef SW2_NES_PICTURE
@@ -576,12 +578,13 @@ void pictureDrawClean(Picture* p, int x, int y, int dw, int dh, int sx, int sy, 
   Picture clean = *p;
   clean.shader = 0; clean.signal = 0; clean.crt = false;
   clean.cornerR = 0; clean.cornerSoft = 1; clean.vigStrength = 0; clean.curve = 0;
-  clean.boost = 1; clean.beamN = 1; clean.beamSub = 0;
+  clean.boost = 1; clean.beamN = 1; clean.beamSub = 0; clean.upscale = 1;
   pictureDraw(&clean, x, y, dw, dh, sx, sy, sw, sh);
 }
 void pictureSetShader(Picture* p, int shader) { p->shader = shader; }
 void pictureSetBoost(Picture* p, float exponent) { p->boost = exponent; }
 void pictureSetBeam(Picture* p, int subframes, int current) { p->beamN = (float)subframes; p->beamSub = (float)current; }
+void pictureSetUpscale(Picture* p, float rowsPerLine) { p->upscale = rowsPerLine >= 1 ? rowsPerLine : 1; }
 int shaderCount() { return progCount; }
 bool shaderOk(int i) { return i >= 0 && i < progCount && progs[i].prog; }
 static std::vector<std::string> shaderFiles;  // loaded again after a GL shutdown
@@ -609,7 +612,7 @@ int loadShaders(const std::vector<std::string>& files, std::string& log) {
     g.corner = glGetUniformLocation(pr, "corner"); g.vignette = glGetUniformLocation(pr, "vignette");
     g.curve = glGetUniformLocation(pr, "curve"); g.frameCount = glGetUniformLocation(pr, "frameCount");
     g.rgbTex = glGetUniformLocation(pr, "rgbTex"); g.nesOff = glGetUniformLocation(pr, "nesOff"); g.nesSrc = glGetUniformLocation(pr, "nesSrc");
-    g.boost = glGetUniformLocation(pr, "boost"); g.beam = glGetUniformLocation(pr, "beam");
+    g.boost = glGetUniformLocation(pr, "boost"); g.beam = glGetUniformLocation(pr, "beam"); g.upscale = glGetUniformLocation(pr, "upscale");
     ok++;
   }
   // NTSC decoder (stand-alone shader).
