@@ -14,6 +14,8 @@ Each app includes this repository as a git submodule at `sw2ui/` (clone with `gi
 - `uigfx.cpp/.h`: OpenGL ES drawing (rectangles, text with FreeType, images, the 3D box, the game picture).
   `SW2_NES_PICTURE` selects the NES picture (colour numbers) in place of an RGB one.
 - `boxart.cpp/.h`: box art and descriptions from ScreenScraper, downloaded on the console.
+- `updater.cpp/.h`: the app updates itself from its GitHub releases (Stable or Preview), replacing its own
+  `.nro` and restarting through the homebrew loader.
 - `audio.cpp/.h`, `json.h`, `crt.h`, `stb_image.cpp`.
 - `*.inc`: the shared parts of the front end, included into each app's `main.cpp` where they belong:
   the game list (`browser.inc`, `romlist.inc`), the box art cache, covers and their optimised pack (`art.inc`),

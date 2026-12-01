@@ -463,7 +463,7 @@ static void threadMain(void* arg) {
   run(j->sys, std::move(j->games), j->again, std::move(j->readFile), j->limit);
   delete j;
 }
-static bool netUp() {
+bool netUp() {  // (also used by the updater)
   static int state = 0;  // 0 not tried, 1 up, -1 failed
   if (state) return state > 0;
   SocketInitConfig c = *socketGetDefaultInitConfig();

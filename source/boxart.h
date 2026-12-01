@@ -43,6 +43,8 @@ bool start(const System& sys, std::vector<Game> games, bool again,
            std::function<bool(const Game&, std::vector<uint8_t>&)> readFile, int limit = 0);  // limit: at most this many games looked up (0: all)
 // The app's exit: cancels a download in progress and waits for its thread (call before shutting down).
 void stop();
+// Starts the sockets and curl once for the app (box art and the updater); false if the network is unavailable.
+bool netUp();
 // Where progress is logged (the app's debug log), from the scraper's thread.
 void setLog(void (*fn)(const char* line));
 
