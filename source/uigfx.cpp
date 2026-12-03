@@ -12,6 +12,8 @@
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
 #include <switch.h>
+#include <atomic>
+#include <functional>
 #include <switch2/services/vi2.h>
 
 #include <stdio.h>
@@ -261,12 +263,12 @@ static void drawTextVerts(Color c) {
       sv = verts;
       for (size_t i = 0; i < sv.size(); i += 4) { sv[i] += off; sv[i + 1] += off; }
       const float a = dark ? (off == 2 ? 0.55f : 0.7f) : (off == 2 ? 0.35f : 0.45f);
-      if (dark) glUniform4f(tColor, 0, 0, 0, a * c.a); else glUniform4f(tColor, 1, 1, 1, a * c.a);
+      if (dark) glUniform4f(tColor, 0, 0, 0, a * c.a * opacity); else glUniform4f(tColor, 1, 1, 1, a * c.a * opacity);
       glBufferData(GL_ARRAY_BUFFER, sv.size() * sizeof(float), sv.data(), GL_STREAM_DRAW);
       glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(sv.size() / 4));
     }
   }
-  glUniform4f(tColor, c.r, c.g, c.b, c.a);
+  glUniform4f(tColor, c.r, c.g, c.b, c.a * opacity);
   glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(float), verts.data(), GL_STREAM_DRAW);
   glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 4));
 }
@@ -349,6 +351,7 @@ static void quad(float x, float y, float w, float h, float u0, float v0, float u
 }
 
 float borderScale = 1;
+float opacity = 1;
 bool squareCorners = false;
 void rect(float x, float y, float w, float h, Color fill, float radius, float border, Color bc) {
   if (windowReleased) return;
@@ -364,8 +367,8 @@ void rect(float x, float y, float w, float h, Color fill, float radius, float bo
   float r = radius; if (r > w / 2) r = w / 2; if (r > h / 2) r = h / 2;
   if (squareCorners && r < std::min(w, h) / 2 - 0.5f) r = 0;  // (a theme's square corners; circles and pills stay round)
   glUniform1f(rRadius, r); glUniform1f(rBorder, border);
-  glUniform4f(rFill, fill.r, fill.g, fill.b, fill.a);
-  glUniform4f(rBorderColor, bc.r, bc.g, bc.b, bc.a);
+  glUniform4f(rFill, fill.r, fill.g, fill.b, fill.a * opacity);
+  glUniform4f(rBorderColor, bc.r, bc.g, bc.b, bc.a * opacity);
   quad(x - 1, y - 1, w + 2, h + 2, 0, 0, 0, 0);
 }
 
@@ -781,7 +784,7 @@ void imageDraw(Image* im, float x, float y, float w, float h, float alpha) {
   if (windowReleased) return;
   x *= UI_SCALE; y *= UI_SCALE; w *= UI_SCALE; h *= UI_SCALE;
   glUseProgram(texProg); setScreen(tScreen);
-  glUniform1i(tMode, 0); glUniform4f(tColor, 1, 1, 1, alpha);
+  glUniform1i(tMode, 0); glUniform4f(tColor, 1, 1, 1, alpha * opacity);
   glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, im->tex); glUniform1i(tTex, 0);
   quad(x, y, w, h, 0, 0, 1, 1);
 }
@@ -938,6 +941,7 @@ void coreDestroy() {
 }
 void coreEnter() { if (coreCtx != EGL_NO_CONTEXT) { glFlush(); if (coreSurfaceless) eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, coreCtx); else eglMakeCurrent(display, surface, surface, coreCtx); } }
 bool coreIsSurfaceless() { return coreSurfaceless; }
+bool coreActive() { return coreCtx != EGL_NO_CONTEXT; }
 void coreLeave() { if (coreCtx != EGL_NO_CONTEXT) { glFlush(); eglMakeCurrent(display, surface, surface, context); } }
 unsigned coreFramebuffer() { return coreFbo; }
 void* coreProc(const char* name) { return (void*)eglGetProcAddress(name); }
@@ -1202,6 +1206,142 @@ bool acquireWindow() {
   return true;
 }
 int generation() { return glGeneration; }
+// A blurred, darkened copy of everything drawn so far this frame, drawn over it (the game list behind Settings).
+// The screen is copied into a quarter-size texture and blurred there (two rounds of a 9-tap Gaussian each way),
+// which is cheap and blurs strongly; drawn back scaled up, it stays smooth.
+static const char* BLUR_FS =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "uniform sampler2D tex; uniform vec2 dir; uniform float gain; uniform float alpha;\n"
+    "in vec2 vuv; out vec4 o;\n"
+    "void main(){\n"
+    "  vec3 c = texture(tex, vuv).rgb * 0.227027;\n"
+    "  c += (texture(tex, vuv + dir * 1.384615).rgb + texture(tex, vuv - dir * 1.384615).rgb) * 0.316216;\n"
+    "  c += (texture(tex, vuv + dir * 3.230769).rgb + texture(tex, vuv - dir * 3.230769).rgb) * 0.070270;\n"
+    "  o = vec4(c * gain, alpha);\n"
+    "}\n";
+static GLuint blurProg = 0, blurTex[2] = {0, 0}, blurFbo[2] = {0, 0};
+static GLint blurScreenLoc = -1, blurTexLoc = -1, blurDirLoc = -1, blurGainLoc = -1, blurAlphaLoc = -1;
+static int blurGen = -1;
+static const int BLUR_W = 480, BLUR_H = 270;
+static bool blurReady() {
+  if (blurGen != glGeneration) { blurProg = 0; blurTex[0] = blurTex[1] = blurFbo[0] = blurFbo[1] = 0; blurGen = glGeneration; }  // (gone with the old GL)
+  if (!blurProg) {
+    std::string err;
+    GLuint pr = program(VS, BLUR_FS, err);
+    if (!err.empty()) { glDeleteProgram(pr); return false; }
+    blurProg = pr;
+    blurScreenLoc = glGetUniformLocation(pr, "screen"); blurTexLoc = glGetUniformLocation(pr, "tex");
+    blurDirLoc = glGetUniformLocation(pr, "dir"); blurGainLoc = glGetUniformLocation(pr, "gain");
+    blurAlphaLoc = glGetUniformLocation(pr, "alpha");
+    for (int i = 0; i < 2; i++) {
+      blurTex[i] = makeTexture(GL_LINEAR);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, BLUR_W, BLUR_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      glGenFramebuffers(1, &blurFbo[i]); glBindFramebuffer(GL_FRAMEBUFFER, blurFbo[i]);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, blurTex[i], 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+  return true;
+}
+void blurBackdrop(float dim) {
+  if (windowReleased) return;
+  if (!blurReady()) { rect(0, 0, UI_W, UI_H, Color{0, 0, 0, 1 - dim}); return; }  // (plain dimming)
+  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+  glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+  // the screen so far -> blurTex[0], at a quarter of its size
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, blurFbo[0]);
+  glBlitFramebuffer(0, 0, SCREEN_W, SCREEN_H, 0, 0, BLUR_W, BLUR_H, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+  glUseProgram(blurProg);
+  glUniform1i(blurTexLoc, 0); glActiveTexture(GL_TEXTURE0);
+  glViewport(0, 0, BLUR_W, BLUR_H);
+  glUniform2f(blurScreenLoc, (float)BLUR_W, (float)BLUR_H); glUniform1f(blurGainLoc, 1.0f); glUniform1f(blurAlphaLoc, 1.0f);
+  for (int pass = 0; pass < 4; pass++) {  // across, down, across, down (an even number: each pass flips it)
+    const int from = pass & 1, to = from ^ 1;
+    glBindFramebuffer(GL_FRAMEBUFFER, blurFbo[to]);
+    glBindTexture(GL_TEXTURE_2D, blurTex[from]);
+    glUniform2f(blurDirLoc, pass & 1 ? 0.0f : 1.0f / BLUR_W, pass & 1 ? 1.0f / BLUR_H : 0.0f);
+    quad(0, 0, (float)BLUR_W, (float)BLUR_H, 0, 0, 1, 1);
+  }
+  // back over the screen, scaled up and darkened
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, SCREEN_W, SCREEN_H);
+  glBindTexture(GL_TEXTURE_2D, blurTex[0]);
+  glUniform2f(blurScreenLoc, (float)SCREEN_W, (float)SCREEN_H); glUniform2f(blurDirLoc, 0, 0); glUniform1f(blurGainLoc, dim);
+  glUniform1f(blurAlphaLoc, opacity);
+  if (opacity < 1) glEnable(GL_BLEND);  // (fading in or out: over the screen as it was)
+  quad(0, 0, (float)SCREEN_W, (float)SCREEN_H, 0, 1, 1, 0);
+  glEnable(GL_BLEND);
+  if (scissor) glEnable(GL_SCISSOR_TEST);
+}
+// A full-size copy of the frame drawn so far, drawn again in later frames (the screen kept while a game starts
+// behind it). Drawn with the blur programme, unblurred.
+static GLuint snapTex = 0, snapFbo = 0;
+static int snapGen = -1;
+void snapshotFree() {
+  if (snapTex && snapGen == glGeneration) { glDeleteFramebuffers(1, &snapFbo); glDeleteTextures(1, &snapTex); }
+  snapTex = snapFbo = 0;
+}
+bool snapshotTake() {
+  snapshotFree();
+  if (windowReleased || !blurReady()) return false;
+  snapTex = makeTexture(GL_NEAREST);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, SCREEN_W, SCREEN_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+  glGenFramebuffers(1, &snapFbo); glBindFramebuffer(GL_FRAMEBUFFER, snapFbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, snapTex, 0);
+  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+  glDisable(GL_SCISSOR_TEST);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, snapFbo);
+  glBlitFramebuffer(0, 0, SCREEN_W, SCREEN_H, 0, 0, SCREEN_W, SCREEN_H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (scissor) glEnable(GL_SCISSOR_TEST);
+  snapGen = glGeneration;
+  return true;
+}
+bool snapshotDraw() {
+  if (!snapTex || snapGen != glGeneration || windowReleased || !blurReady()) return false;
+  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+  glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+  glUseProgram(blurProg);
+  glUniform1i(blurTexLoc, 0); glActiveTexture(GL_TEXTURE0);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, SCREEN_W, SCREEN_H);
+  glBindTexture(GL_TEXTURE_2D, snapTex);
+  glUniform2f(blurScreenLoc, (float)SCREEN_W, (float)SCREEN_H); glUniform2f(blurDirLoc, 0, 0); glUniform1f(blurGainLoc, 1.0f); glUniform1f(blurAlphaLoc, 1.0f);
+  quad(0, 0, (float)SCREEN_W, (float)SCREEN_H, 0, 1, 1, 0);
+  glEnable(GL_BLEND);
+  if (scissor) glEnable(GL_SCISSOR_TEST);
+  return true;
+}
+// Frames drawn by a second thread while this one is held up (a game's display opening): the GL context moves to
+// it until presenterStop, so this thread must make no GL calls meanwhile (nor may anything else use the window).
+static Thread presThread;
+static std::atomic<bool> presStop{false};
+static std::function<void()> presDraw;
+static bool presOn = false;
+static void presenterMain(void*) {
+  eglMakeCurrent(display, surface, surface, context);
+  while (!presStop.load(std::memory_order_acquire)) { beginFrame(Color{0, 0, 0, 1}); presDraw(); endFrame(0); }
+  glFlush();
+  eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+bool presenterStart(std::function<void()> draw, int core, int priority) {
+  if (windowReleased || presOn) return false;
+  glFlush();
+  if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) return false;
+  presDraw = std::move(draw); presStop = false;
+  if (R_FAILED(threadCreate(&presThread, presenterMain, nullptr, nullptr, 0x40000, priority, core))) { eglMakeCurrent(display, surface, surface, context); return false; }
+  if (R_FAILED(threadStart(&presThread))) { threadClose(&presThread); eglMakeCurrent(display, surface, surface, context); return false; }
+  presOn = true;
+  return true;
+}
+void presenterStop() {
+  if (!presOn) return;
+  presStop.store(true, std::memory_order_release);
+  threadWaitForExit(&presThread); threadClose(&presThread);
+  presOn = false; presDraw = nullptr;
+  eglMakeCurrent(display, surface, surface, context);
+}
 bool windowHeld() { return !windowReleased; }
 void setHighRefresh(bool on) {
   NWindow* win = nwindowGetDefault();

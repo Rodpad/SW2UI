@@ -3,6 +3,7 @@
 // Coordinates are screen pixels, origin top left, on a fixed 1920x1080 surface.
 #pragma once
 #include <stdint.h>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,14 @@ void waitPrevious();
 void releaseWindow();   // give the NWindow to the Vulkan game display (GL context stays, surfaceless)
 bool acquireWindow();   // take it back
 bool windowHeld();
+void blurBackdrop(float dim);  // everything drawn so far this frame: blurred, times dim (behind a window)
+bool snapshotTake();     // keep a copy of everything drawn so far this frame
+bool snapshotDraw();     // draw the kept copy over the whole screen (false: none, or lost with the old GL)
+void snapshotFree();
+// While this thread is held up, a second thread (on core, at priority) draws frames: each a black screen and then
+// draw(). This thread makes no GL calls until presenterStop (false: not started; nothing changed).
+bool presenterStart(std::function<void()> draw, int core, int priority);
+void presenterStop();
 int generation();        // changes when GL was built again (pictures need their CRT set-up again)
 bool screenshot(const char* path);
 bool screenshotThumbnail(const char* path);
@@ -51,6 +60,7 @@ float textWidth(const std::string& s, float size, Font f = REGULAR);
 // it: for centring short labels exactly (a capital L's box has empty room on its right, and capitals none below).
 // Borders (the border of rect) this much thicker: set by the theme (the Retro themes draw theirs bolder).
 extern float borderScale;
+extern float opacity;  // everything drawn (rects, text, images, the blurred backdrop) at this much of its own (a fade)
 extern bool squareCorners;
 // UI FONT: a font file (and its bold, or the same file) in place of the regular and bold fonts; weights: a variable
 // font's wght (0: as it is); nullptr: the usual fonts. setFontScale: every regular / bold text's size, and whether a
@@ -138,6 +148,7 @@ bool coreCreate(int w, int h, std::string& error);
 void coreDestroy();
 void coreEnter();
 bool coreIsSurfaceless();
+bool coreActive();  // a core context exists (coreCreate)
 void coreLeave();
 unsigned coreFramebuffer();
 void* coreProc(const char* name);
