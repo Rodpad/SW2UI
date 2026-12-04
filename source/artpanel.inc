@@ -38,10 +38,23 @@ static void drawArtPanel(float x, float y, float w, float h, const Rom* rom) {
     float swing;
 #ifdef SW2_SNES_BOX_ROTATE
     {  // Turn continuously, pausing while dragged; keep the user's chosen angle on release.
-      static double last = 0; static float angle = 0; static string game;
+      // The right stick turns it instead: its left-right position is the angle, from half a turn one
+      // way at the far left to half a turn the other way at the far right (the front when centred).
+      // Left centred for a second, the box turns on by itself again from there. Starting to turn it
+      // takes a clear push to the side (past half way, and mostly sideways), so scrolling the
+      // description up and down with the same stick does not turn it; once turning, it follows.
+      static double last = 0, stickAt = -1e9; static float angle = 0; static string game;
       const double now = nowMs(), dt = last ? std::min(0.1, (now - last) / 1000.0) : 0; last = now;
       if (game != rom->name) { game = rom->name; angle = 0; }
-      if (!(touchIsDown && now - artTouchedAt < 150)) {
+      const float dead = 0.15f, sx = artStickX, sy = artStickY;
+      const bool turning = now - stickAt < 1000;
+      if (turning ? fabsf(sx) > dead : fabsf(sx) > 0.5f && fabsf(sx) > 2 * fabsf(sy)) stickAt = now;
+      if (now - stickAt < 1000) {
+        const float s = fabsf(sx) > dead ? (sx > 0 ? 1 : -1) * std::min(1.0f, (fabsf(sx) - dead) / (1 - dead)) : 0;
+        const float d = fmodf(s * 180 - angle + 540, 360) - 180;  // to the stick's angle, the shortest way
+        angle = fmodf(angle + d * (1 - (float)exp(-dt * 14)) + 360, 360);
+        artPitch *= (float)exp(-dt * 8);
+      } else if (!(touchIsDown && now - artTouchedAt < 150)) {
         angle = fmodf(angle + (float)dt * 24.0f, 360.0f);
         artPitch *= (float)exp(-dt * 8);
       }
@@ -59,8 +72,26 @@ static void drawArtPanel(float x, float y, float w, float h, const Rom* rom) {
         if (fabsf(artPitch) < 0.05f) artPitch = 0;
       }
     }
-    // an even, slow swing left and right, from facing straight ahead when the game is highlighted
-    swing = 32 * sinf((float)((nowMs() - artSince) / 1000.0) * 0.55f);
+    {  // an even, slow swing left and right, from facing straight ahead when the game is highlighted;
+       // the right stick turns it instead, as on the turning box above (a clear sideways push starts
+       // it; half a turn either way at the far left and right); a second after it is left centred,
+       // the swing starts again from the front
+      static double last = 0, stickAt = -1e9; static float steerAngle = 0; static bool steering = false;
+      const double now = nowMs(), dt = last ? std::min(0.1, (now - last) / 1000.0) : 0; last = now;
+      const float dead = 0.15f, sx = artStickX, sy = artStickY;
+      const bool turning = now - stickAt < 1000;
+      if (turning ? fabsf(sx) > dead : fabsf(sx) > 0.5f && fabsf(sx) > 2 * fabsf(sy)) stickAt = now;
+      if (now - stickAt < 1000) {
+        if (!steering) { steering = true; steerAngle = 32 * sinf((float)((now - artSince) / 1000.0) * 0.55f); }
+        const float st = fabsf(sx) > dead ? (sx > 0 ? 1 : -1) * std::min(1.0f, (fabsf(sx) - dead) / (1 - dead)) : 0;
+        const float d = fmodf(st * 180 - steerAngle + 540, 360) - 180;  // to the stick's angle, the shortest way
+        steerAngle = fmodf(steerAngle + d * (1 - (float)exp(-dt * 14)) + 540, 360) - 180;
+        swing = steerAngle;
+      } else {
+        if (steering) { steering = false; artSince = now; }  // (centred: the swing goes on from the front)
+        swing = 32 * sinf((float)((now - artSince) / 1000.0) * 0.55f);
+      }
+    }
 #endif
     const float yaw = swing + artYaw, pitch = 6 + artPitch;
     // for now (until the ScreenScraper sides): the front's art on a black box

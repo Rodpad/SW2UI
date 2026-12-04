@@ -28,6 +28,8 @@ void beginFrame(Color clear);
 // to finish each frame right after the swap.
 void endFrame(int queueMode = 0);
 void waitPrevious();
+// Waits until the GPU has finished this frame's drawing (to present it at an exact time).
+void finishDrawing();
 void releaseWindow();   // give the NWindow to the Vulkan game display (GL context stays, surfaceless)
 bool acquireWindow();   // take it back
 bool windowHeld();
@@ -113,7 +115,16 @@ void pictureDestroy(Picture* p);
 int loadShaders(const std::vector<std::string>& files, std::string& log);
 void pictureSetShader(Picture* p, int shader);
 void pictureSetBoost(Picture* p, float exponent);            // 1 = off
-void pictureSetBeam(Picture* p, int subframes, int current); // CRT beam simulation; 1 subframe = off
+// CRT beam simulation, the last step: the screen refreshes `subframes` times per game frame (1 = off)
+// and this draw is refresh `current` (0 = a new frame). lcd: the scan drifts slowly (LCD screens).
+void pictureSetBeam(Picture* p, int subframes, int current, bool lcd = true, bool bfi = false);  // bfi: lit for the first refresh, black for the rest
+void pictureSetInterp(Picture* p, int current);  // 120 Hz: refresh 0 an in-between frame, refresh 1 the frame (pictureSetBeam ends it)
+// Framegen for any picture rate (pictureSetBeam ends it): pictureFramegenNext when a new picture is in
+// the frame (before drawing it); pictureSetFramegen: the time the next draws show, in pictures from the
+// previous one (0) to this one (1): between them in-between frames (interpolation), above 1 the
+// picture moved on along its motion (extrapolation).
+void pictureFramegenNext(Picture* p);
+void pictureSetFramegen(Picture* p, float t);
 // Picture rows per console line, for shaders that draw the console's scanlines (SW2PS2 at 2x/4x internal
 // resolution draws more rows than the PS2 sent lines); 1 = one row per line (the default).
 void pictureSetUpscale(Picture* p, float rowsPerLine);
@@ -163,7 +174,8 @@ void imageUpload(Image* im, const uint32_t* rgba);
 void imageDraw(Image* im, float x, float y, float w, float h, float alpha = 1.0f);
 void imageDestroy(Image* im);
 // A smooth-scaled image (mipmapped), for art shown at any size.
-Image* imageCreateSmooth(int w, int h, const uint32_t* rgba);
+Image* imageCreateSmooth(int w, int h, const uint32_t* rgba);  // mipmapped, anisotropic where the GPU has it
+float textureAnisotropy();  // the anisotropic filtering smooth images get (0: none)
 int imageWidth(Image* im);
 int imageHeight(Image* im);
 

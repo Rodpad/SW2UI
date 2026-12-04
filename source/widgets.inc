@@ -232,5 +232,6 @@ static void cycleView() {
 }
 static float bioScroll = 0, bioScrollMax = 0, artYaw = 0, artPitch = 0;  // the panel: description scroll, the box's turn (by touch)
 static double artSince = 0;  // when this game was highlighted (the box's swing starts from the centre)
+static float artStickX = 0, artStickY = 0;  // the right stick, -1 to 1 (the app sets it each frame): left-right turns the box
 static double artTouchedAt = 0;  // the last time a finger turned the box (let go: it eases back)
 static string artPanelGame;

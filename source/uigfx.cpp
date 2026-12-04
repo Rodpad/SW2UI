@@ -390,6 +390,9 @@ struct Picture {
   int fw, fh;  // size of the current frame within the texture
 #endif
   float boost, beamN, beamSub;
+  bool beamLcd;  // LCD: the scan drifts slowly (no image retention); OLED: it stays put
+  bool beamBfi;  // black frame insertion in place of the scan: the frame for the first refresh, then black
+  GLuint beamTex[2], beamFbo[2]; int beamCur;  // CRT beam simulation: this frame's and the previous frame's finished picture
   float upscale;  // picture rows per console line (SW2PS2 internal resolution); 1 = the same
 #ifndef SW2_NES_PICTURE
   // SMAA (pictureSetAa): the frame is anti-aliased into aaOut before the picture shader reads it.
@@ -397,6 +400,13 @@ struct Picture {
   int aa, aaW, aaH;
   GLuint aaColor, aaEdges, aaBlend, aaOut, aaRead, aaFbo[4];  // aaFbo: colour copy, edges, weights, result
 #endif
+  // Framegen: the previous picture, the motion of each 8x8 block from it to this one, the made frame,
+  // a copy of this picture (the next one's previous), and (SW2NES with an NTSC signal) the same for
+  // its colour numbers; made when first needed. fgPending: a new picture, its motion still to measure;
+  // fgPhase: the time the next draw shows (pictureSetFramegen). ipValid / ipValidC: ipPrev / ipPrevC
+  // and the motion describe the way to this picture; ipLastOk / ipLastCOk: ipLast / ipLastC hold it.
+  bool interp, fgPending, ipValid, ipValidC, ipMidCOk, ipLastOk, ipLastCOk; float fgPhase; int ipW, ipH;
+  GLuint ipPrev, ipMv, ipMid, ipPrevC, ipMidC, ipLast, ipLastC, ipFbo[9];  // ipFbo: motion, made frame, previous, current, previous / made / current colour numbers, last, last colour numbers
 };
 static GLuint ntscProg = 0;
 static GLint nScreen, nColors, nInSize, nFrame, nDotCrawl, nLumaWin, nChromaWin, nSvideo, nDecode, nGamma;
@@ -418,10 +428,14 @@ static void pictureAllocGL(Picture* p) {
   p->rows = makeTexture(GL_NEAREST);
   p->cols = makeTexture(GL_NEAREST);
   p->colorTex = p->ntscTex = p->fbo = 0; p->crt = false; p->crtRows = p->crtCols = 0; p->signal = 0;
+  p->beamTex[0] = p->beamTex[1] = p->beamFbo[0] = p->beamFbo[1] = 0;  // (made again when next needed)
 #ifndef SW2_NES_PICTURE
   p->aaW = p->aaH = 0; p->aaColor = p->aaEdges = p->aaBlend = p->aaOut = p->aaRead = 0;  // (the old GL objects went with GL)
   for (GLuint& f : p->aaFbo) f = 0;
 #endif
+  p->ipValid = p->ipValidC = p->ipMidCOk = p->ipLastOk = p->ipLastCOk = p->fgPending = false; p->ipW = p->ipH = 0;
+  p->ipPrev = p->ipMv = p->ipMid = p->ipPrevC = p->ipMidC = p->ipLast = p->ipLastC = 0;
+  for (GLuint& f : p->ipFbo) f = 0;
 }
 Picture* pictureCreate(int w, int h) {
   Picture* p = new Picture();
@@ -429,6 +443,9 @@ Picture* pictureCreate(int w, int h) {
   p->w = w; p->h = h; p->crt = false; p->crtRows = p->crtCols = 0;
   p->cornerR = 0; p->cornerSoft = 1; p->vigStrength = 0; p->vigStart = 0.5f; p->curve = 0; p->shader = 0;
   p->tex = makeTexture(GL_LINEAR);  // shaders read exact texels with texelFetch, bilinear with texture()
+  p->beamLcd = true; p->beamBfi = false; p->beamCur = 0; p->beamTex[0] = p->beamTex[1] = p->beamFbo[0] = p->beamFbo[1] = 0;
+  p->interp = p->ipValid = p->ipValidC = p->ipMidCOk = p->ipLastOk = p->ipLastCOk = p->fgPending = false; p->fgPhase = 1; p->ipW = p->ipH = 0;
+  p->ipPrev = p->ipMv = p->ipMid = p->ipPrevC = p->ipMidC = p->ipLast = p->ipLastC = 0; for (GLuint& f : p->ipFbo) f = 0;
 #ifdef SW2_NES_PICTURE
   p->signal = 0; p->colorTex = p->ntscTex = p->fbo = 0; p->gammaOut = 1; p->emuFrame = 0; p->boost = 1; p->beamN = 1; p->beamSub = 0; p->upscale = 1;
 #else
@@ -597,8 +614,333 @@ static bool smaaRun(Picture* p) {
   return true;
 }
 #endif
+/* CRT beam simulation (after Blur Busters' and Timothy Lottes' CRT beam simulator, MIT): the screen
+ * refreshes N times per game frame (2 at 120 Hz), and each refresh shows the picture as a CRT's
+ * rolling scan would light it during that part of the frame. A row starts glowing when the beam
+ * reaches it (top to bottom over the frame) and stays lit for as long as its brightness needs: in
+ * linear light, a colour c is lit at full brightness for c of a frame, so its average over the frame
+ * is c (the same brightness as without the simulation) and dim and mid-tone pixels are pulsed, which
+ * sharpens motion as on a CRT. A row near the bottom whose glow outlasts the frame carries on into
+ * the next frame's first refresh with its own (the previous frame's) colour, so the scan has no seam.
+ * It is the last step: it reads the finished picture (shader, signal, curvature, vignette, corners,
+ * boost) from a screen-sized target. LCD: the scan's starting point drifts by 0.1% of the height a
+ * frame, so a still picture's bright rows are not always lit in the same (even or odd) refresh; with
+ * a fixed pattern an LCD's alternating pixel drive can build up image retention. OLED: no drift. */
+static const char* BEAM_FS =
+    "#version 300 es\nprecision highp float;\n"
+    "in vec2 vpos; uniform sampler2D cur, prev; uniform vec2 span; uniform vec2 beam; uniform float phase, bfi; out vec4 fragColor;\n"
+    "void main() {\n"
+    "  ivec2 px = ivec2(gl_FragCoord.xy);\n"
+    "  if (bfi > 0.5) { fragColor = vec4(beam.y < 0.5 ? texelFetch(cur, px, 0).rgb : vec3(0.0), 1.0); return; }\n"  // BFI
+    "  vec3 c = pow(texelFetch(cur, px, 0).rgb, vec3(2.2)), o = pow(texelFetch(prev, px, 0).rgb, vec3(2.2));\n"
+    "  float y = fract(clamp((vpos.y - span.x) / span.y, 0.0, 0.9999) + phase);\n"   // where the beam is: 0 at the picture's top
+    "  float n = beam.x, a = beam.y / n, b = (beam.y + 1.0) / n;\n"                    // this refresh: [a, b) of the frame
+    "  vec3 lit = clamp(min(vec3(b), y + c) - max(a, y), 0.0, 1.0 / n)\n"               // this frame's glow [y, y + c)
+    "           + clamp(min(vec3(b), y + o - 1.0) - a, 0.0, 1.0 / n);\n"                // the previous frame's, past the frame's end
+    "  fragColor = vec4(pow(clamp(lit * n, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);\n"
+    "}\n";
+static GLuint beamProg = 0;
+static GLint bScreen, bCur, bPrev, bSpan, bBeam, bPhase, bBfi;
+static void loadBeam(std::string& log) {
+  std::string err;
+  GLuint pr = program(VS, BEAM_FS, err);
+  if (!err.empty()) { log += "beam: " + err.substr(0, 300) + "; "; glDeleteProgram(pr); beamProg = 0; return; }
+  beamProg = pr;
+  bScreen = glGetUniformLocation(pr, "screen"); bCur = glGetUniformLocation(pr, "cur"); bPrev = glGetUniformLocation(pr, "prev");
+  bSpan = glGetUniformLocation(pr, "span"); bBeam = glGetUniformLocation(pr, "beam"); bPhase = glGetUniformLocation(pr, "phase"); bBfi = glGetUniformLocation(pr, "bfi");
+}
+static void beamFree(Picture* p) {
+  for (int i = 0; i < 2; i++) {
+    if (p->beamFbo[i]) glDeleteFramebuffers(1, &p->beamFbo[i]);
+    if (p->beamTex[i]) glDeleteTextures(1, &p->beamTex[i]);
+    p->beamFbo[i] = p->beamTex[i] = 0;
+  }
+}
+static bool beamTargets(Picture* p) {
+  if (p->beamFbo[0] && p->beamFbo[1]) return true;
+  for (int i = 0; i < 2; i++) {
+    p->beamTex[i] = makeTexture(GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, SCREEN_W, SCREEN_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &p->beamFbo[i]); glBindFramebuffer(GL_FRAMEBUFFER, p->beamFbo[i]);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p->beamTex[i], 0);
+    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!ok) { beamFree(p); return false; }
+  }
+  return true;
+}
+/* Framegen: frames made between or after the game's pictures, from how parts of the picture moved.
+ * When a new picture arrives, pass 1 finds the motion of each 8x8 block from the previous picture
+ * (every step up to 4 pixels each way, every other step up to 16 and then the steps around the best
+ * of those; short moves preferred so flat areas stay still). A frame at time t (0 the previous
+ * picture, 1 this one; between them: interpolation, after: extrapolation) is made by pass 2: each
+ * pixel takes the motion of its block, a neighbour's, the block its own motion leads to, or none,
+ * whichever has its two ends (the previous picture at time 0, this one at time 1, along that motion)
+ * matching best around it, and shows the picture along it at time t. Where nothing matches
+ * (something appeared, changed or moved too far), it shows the nearer picture as it is. Pixels move
+ * by whole pixels, so pixel art stays sharp. Works on the frame before the shader and every effect,
+ * so the made frame gets them too. At a higher internal resolution (SW2PS2 at 2x or more) the search
+ * steps by that many pixels, so it reaches as far on screen for the same work. SW2NES with an NTSC
+ * signal: the colour numbers the signal is made from get the same frame (pass 3: the same choice,
+ * each pixel's number taken from the nearer picture along its motion). */
+static int picFW(const Picture* p) {
+#ifdef SW2_NES_PICTURE
+  return p->w;
+#else
+  return p->fw;
+#endif
+}
+static int picFH(const Picture* p) {
+#ifdef SW2_NES_PICTURE
+  return p->h;
+#else
+  return p->fh;
+#endif
+}
+#define IP_R "16"  // the motion's reach, in steps (and its offset in the motion texture)
+static const char* IP_ME_FS =
+    "#version 300 es\nprecision highp float; precision highp int;\n"
+    "uniform sampler2D cur, prev; uniform ivec2 size; uniform int k; out vec4 o;\n"
+    "float d3(vec3 a, vec3 b) { vec3 t = abs(a - b); return t.r + t.g + t.b; }\n"
+    "ivec2 b;\n"
+    "float cost(ivec2 d) {\n"
+    "  float sad = 0.02 * float(abs(d.x) + abs(d.y));\n"                              // short moves preferred
+    "  for (int y = 0; y < 8; y += 2) for (int x = 0; x < 8; x += 2) {\n"            // 16 of the 64 pixels, staggered
+    "    ivec2 q = min(b + ivec2(x + (y & 2) / 2, y) * k, size - 1);\n"
+    "    sad += d3(texelFetch(cur, q, 0).rgb, texelFetch(prev, clamp(q - d * k, ivec2(0), size - 1), 0).rgb);\n"
+    "  }\n"
+    "  return sad;\n"
+    "}\n"
+    "void main() {\n"
+    "  b = ivec2(gl_FragCoord.xy) * 8 * k;\n"
+    "  float best = 1e9; ivec2 bv = ivec2(0);\n"
+    "  for (int dy = -4; dy <= 4; dy++) for (int dx = -4; dx <= 4; dx++) {\n"          // near: every step
+    "    float c = cost(ivec2(dx, dy)); if (c < best) { best = c; bv = ivec2(dx, dy); }\n"
+    "  }\n"
+    "  for (int dy = -16; dy <= 16; dy += 2) for (int dx = -16; dx <= 16; dx += 2) {\n"  // far: every other step
+    "    if (abs(dx) <= 4 && abs(dy) <= 4) continue;\n"
+    "    float c = cost(ivec2(dx, dy)); if (c < best) { best = c; bv = ivec2(dx, dy); }\n"
+    "  }\n"
+    "  if (abs(bv.x) > 4 || abs(bv.y) > 4) {\n"                                       // and the steps around a far one
+    "    ivec2 f = bv;\n"
+    "    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {\n"
+    "      ivec2 d = clamp(f + ivec2(dx, dy), ivec2(-16), ivec2(16));\n"
+    "      float c = cost(d); if (c < best) { best = c; bv = d; }\n"
+    "    }\n"
+    "  }\n"
+    "  o = vec4(vec2(bv + 16) / 255.0, 0.0, 1.0);\n"
+    "}\n";
+// Pass 2 (and 3, with INDEX: the colour numbers): the choice of motion per pixel, the frame at time t.
+static const char* IP_MID_BODY =
+    "uniform sampler2D cur, prev, mv; uniform ivec2 size, msize; uniform int k; uniform float t;\n"
+    "float d3(vec3 a, vec3 b) { vec3 u = abs(a - b); return u.r + u.g + u.b; }\n"
+    "vec3 C(ivec2 p) { return texelFetch(cur, clamp(p, ivec2(0), size - 1), 0).rgb; }\n"
+    "vec3 P(ivec2 p) { return texelFetch(prev, clamp(p, ivec2(0), size - 1), 0).rgb; }\n"
+    "ivec2 V(ivec2 nb) { return (ivec2(texelFetch(mv, clamp(nb, ivec2(0), msize - 1), 0).rg * 255.0 + 0.5) - R) * k; }\n"
+    "void main() {\n"
+    "  ivec2 x = ivec2(gl_FragCoord.xy); int bs = 8 * k; ivec2 bk = x / bs;\n"
+    "  ivec2 v0 = V(bk);\n"
+    "  ivec2 fb = max(x + v0 - ivec2(round(vec2(v0) * t)), ivec2(0)) / bs;\n"            // the block its own motion leads to
+    "  float best = 1e9; ivec2 bh = ivec2(0), bg = ivec2(0);\n"
+    "  for (int c = 0; c < 7; c++) {\n"                                                 // its block, the 4 around it, none, the one it leads to
+    "    ivec2 v = c == 0 ? v0 : c == 5 ? ivec2(0) : c == 6 ? V(fb) : V(bk + (c == 1 ? ivec2(-1, 0) : c == 2 ? ivec2(1, 0) : c == 3 ? ivec2(0, -1) : ivec2(0, 1)));\n"
+    "    ivec2 h = ivec2(round(vec2(v) * t)), g = v - h;\n"                              // previous picture at x - h, this one at x + g
+    "    float e = 0.01 * float(abs(v.x) + abs(v.y)) / float(k);\n"
+    "    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) e += d3(P(x - h + ivec2(i, j) * k), C(x + g + ivec2(i, j) * k));\n"
+    "    if (e < best) { best = e; bh = h; bg = g; }\n"
+    "  }\n"
+    "  bool matched = best <= 1.5;\n"                                                    // no good match: the nearer picture
+    "#ifdef INDEX\n"
+    "  ivec2 q = clamp(matched ? (t < 0.5 ? x - bh : x + bg) : x, ivec2(0), size - 1);\n"
+    "  o = t < 0.5 ? texelFetch(pc, q, 0) : texelFetch(cc, q, 0);\n"
+    "#else\n"
+    "  o = vec4(matched ? (t < 1.0 ? mix(P(x - bh), C(x + bg), t) : C(x + bg)) : (t < 0.5 ? P(x) : C(x)), 1.0);\n"
+    "#endif\n"
+    "}\n";
+static GLuint ipMeProg = 0, ipMidProg = 0, ipMidCProg = 0;
+static GLint ipMeScreen, ipMeCur, ipMePrev, ipMeSize, ipMeK;
+struct IpMidLoc { GLint screen, cur, prev, mv, size, msize, pc, cc, k, t; };
+static IpMidLoc ipMidLoc, ipMidCLoc;
+static void ipMidLocs(GLuint pr, IpMidLoc& l) {
+  l.screen = glGetUniformLocation(pr, "screen"); l.cur = glGetUniformLocation(pr, "cur"); l.prev = glGetUniformLocation(pr, "prev");
+  l.mv = glGetUniformLocation(pr, "mv"); l.size = glGetUniformLocation(pr, "size"); l.msize = glGetUniformLocation(pr, "msize");
+  l.pc = glGetUniformLocation(pr, "pc"); l.cc = glGetUniformLocation(pr, "cc"); l.k = glGetUniformLocation(pr, "k"); l.t = glGetUniformLocation(pr, "t");
+}
+static void loadInterp(std::string& log) {
+  static const std::string head = "#version 300 es\nprecision highp float; precision highp int;\n#define R " IP_R "\n";
+  const std::string mid = head + "out vec4 o;\n" + IP_MID_BODY;
+  const std::string midC = head + "#define INDEX\nuniform highp usampler2D pc, cc; out uvec4 o;\n" + IP_MID_BODY;
+  std::string err;
+  GLuint a = program(VS, IP_ME_FS, err);
+  if (!err.empty()) { log += "framegen: " + err.substr(0, 300) + "; "; glDeleteProgram(a); return; }
+  GLuint b = program(VS, mid.c_str(), err);
+  if (!err.empty()) { log += "framegen: " + err.substr(0, 300) + "; "; glDeleteProgram(a); glDeleteProgram(b); return; }
+  ipMeProg = a; ipMidProg = b;
+  ipMeScreen = glGetUniformLocation(a, "screen"); ipMeCur = glGetUniformLocation(a, "cur"); ipMePrev = glGetUniformLocation(a, "prev"); ipMeSize = glGetUniformLocation(a, "size"); ipMeK = glGetUniformLocation(a, "k");
+  ipMidLocs(b, ipMidLoc);
+#ifdef SW2_NES_PICTURE
+  GLuint c = program(VS, midC.c_str(), err);
+  if (!err.empty()) { log += "framegen (NTSC): " + err.substr(0, 300) + "; "; glDeleteProgram(c); }
+  else { ipMidCProg = c; ipMidLocs(c, ipMidCLoc); }
+#endif
+}
+static void interpFree(Picture* p) {
+  for (GLuint& f : p->ipFbo) { if (f) glDeleteFramebuffers(1, &f); f = 0; }
+  for (GLuint* t : {&p->ipPrev, &p->ipMv, &p->ipMid, &p->ipPrevC, &p->ipMidC, &p->ipLast, &p->ipLastC}) { if (*t) glDeleteTextures(1, t); *t = 0; }
+  p->ipValid = p->ipValidC = p->ipMidCOk = p->ipLastOk = p->ipLastCOk = false; p->ipW = p->ipH = 0;
+}
+static bool fboFor(GLuint& fbo, GLuint tex) {
+  glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+  const bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  return ok;
+}
+static bool interpTargets(Picture* p) {
+  if (!p->ipFbo[0]) {
+    const int mw = (p->w + 7) / 8, mh = (p->h + 7) / 8;
+    p->ipPrev = makeTexture(GL_NEAREST); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p->w, p->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    p->ipMv = makeTexture(GL_NEAREST); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mw, mh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    p->ipMid = makeTexture(GL_LINEAR); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p->w, p->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    p->ipLast = makeTexture(GL_NEAREST); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p->w, p->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    bool ok = fboFor(p->ipFbo[0], p->ipMv);
+    ok = fboFor(p->ipFbo[1], p->ipMid) && ok;
+    ok = fboFor(p->ipFbo[2], p->ipPrev) && ok;
+    ok = fboFor(p->ipFbo[3], p->tex) && ok;
+    ok = fboFor(p->ipFbo[7], p->ipLast) && ok;
+    if (!ok) { interpFree(p); return false; }
+  }
+#ifdef SW2_NES_PICTURE
+  if (p->colorTex && !p->ipFbo[4] && ipMidCProg) {  // the colour numbers' too (once the NTSC signal has been on)
+    p->ipPrevC = makeTexture(GL_NEAREST); glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, p->w, p->h, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, NULL);
+    p->ipMidC = makeTexture(GL_NEAREST); glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, p->w, p->h, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, NULL);
+    p->ipLastC = makeTexture(GL_NEAREST); glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, p->w, p->h, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, NULL);
+    bool ok = fboFor(p->ipFbo[4], p->ipPrevC);
+    ok = fboFor(p->ipFbo[5], p->ipMidC) && ok;
+    ok = fboFor(p->ipFbo[6], p->colorTex) && ok;
+    ok = fboFor(p->ipFbo[8], p->ipLastC) && ok;
+    if (!ok) {
+      for (int i = 4; i < 9; i++) if (i != 7) { if (p->ipFbo[i]) glDeleteFramebuffers(1, &p->ipFbo[i]); p->ipFbo[i] = 0; }
+      for (GLuint* t : {&p->ipPrevC, &p->ipMidC, &p->ipLastC}) { if (*t) glDeleteTextures(1, t); *t = 0; }
+      p->ipLastCOk = false;
+    }
+  }
+#endif
+  return true;
+}
+// k: pixels per step at a higher internal resolution (SW2PS2 at 2x, 3x: the same reach on screen);
+// the motion texture's blocks.
+static int fgStep(int fh) { return std::max(1, (int)lround(fh / 480.0)); }
+static void blitFbo(GLuint from, GLuint to, int w, int h) {
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
+  glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+// A new picture is in the frame: the last one becomes the previous, the motion between them is
+// measured (pass 1), and this one is kept for the next.
+static void framegenAdvance(Picture* p) {
+  p->ipValid = p->ipValidC = false;
+  if (!ipMeProg || !interpTargets(p)) return;
+  const int fw = picFW(p), fh = picFH(p);
+  glDisable(GL_SCISSOR_TEST);
+  if (p->ipLastOk && p->ipW == fw && p->ipH == fh) {
+    std::swap(p->ipPrev, p->ipLast); std::swap(p->ipFbo[2], p->ipFbo[7]);
+    const int k = fgStep(fh), mw = (fw + 8 * k - 1) / (8 * k), mh = (fh + 8 * k - 1) / (8 * k);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, p->ipPrev);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, p->tex);
+    glBindFramebuffer(GL_FRAMEBUFFER, p->ipFbo[0]); glViewport(0, 0, mw, mh);
+    glUseProgram(ipMeProg);
+    glUniform2f(ipMeScreen, (float)mw, (float)mh); glUniform1i(ipMeCur, 0); glUniform1i(ipMePrev, 1); glUniform2i(ipMeSize, fw, fh); glUniform1i(ipMeK, k);
+    quad(0, 0, (float)mw, (float)mh, 0, 0, 1, 1);
+    glEnable(GL_BLEND);
+    p->ipValid = true;
+  }
+  blitFbo(p->ipFbo[3], p->ipFbo[7], fw, fh);
+  p->ipLastOk = true; p->ipW = fw; p->ipH = fh;
+#ifdef SW2_NES_PICTURE
+  if (p->signal && p->colorTex && p->ipFbo[4]) {
+    if (p->ipValid && p->ipLastCOk) { std::swap(p->ipPrevC, p->ipLastC); std::swap(p->ipFbo[4], p->ipFbo[8]); p->ipValidC = true; }
+    blitFbo(p->ipFbo[6], p->ipFbo[8], fw, fh);
+    p->ipLastCOk = true;
+  } else p->ipLastCOk = false;
+#endif
+  glBindFramebuffer(GL_FRAMEBUFFER, 0); glViewport(0, 0, SCREEN_W, SCREEN_H);
+}
+// The frame at time t into ipMid (and ipMidC: ipMidCOk); false: none, show the picture as it is.
+static bool framegenMake(Picture* p, float t) {
+  p->ipMidCOk = false;
+  if (!p->ipValid) return false;
+  const int fw = picFW(p), fh = picFH(p);
+  const int k = fgStep(fh), mw = (fw + 8 * k - 1) / (8 * k), mh = (fh + 8 * k - 1) / (8 * k);
+  glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+  glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, p->ipPrev);
+  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, p->tex);
+  glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, p->ipMv);
+  auto midPass = [&](GLuint prog, const IpMidLoc& l, GLuint fbo) {
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo); glViewport(0, 0, fw, fh);
+    glUseProgram(prog);
+    glUniform2f(l.screen, (float)fw, (float)fh); glUniform1i(l.cur, 0); glUniform1i(l.prev, 1); glUniform1i(l.mv, 2);
+    glUniform2i(l.size, fw, fh); glUniform2i(l.msize, mw, mh); glUniform1i(l.k, k); glUniform1f(l.t, t);
+    if (l.pc >= 0) glUniform1i(l.pc, 3);
+    if (l.cc >= 0) glUniform1i(l.cc, 4);
+    quad(0, 0, (float)fw, (float)fh, 0, 0, 1, 1);
+  };
+  midPass(ipMidProg, ipMidLoc, p->ipFbo[1]);
+#ifdef SW2_NES_PICTURE
+  if (p->signal && p->colorTex && p->ipFbo[4] && p->ipValidC) {
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, p->ipPrevC);
+    glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, p->colorTex);
+    midPass(ipMidCProg, ipMidCLoc, p->ipFbo[5]);
+    p->ipMidCOk = true;
+  }
+#endif
+  glActiveTexture(GL_TEXTURE0);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0); glViewport(0, 0, SCREEN_W, SCREEN_H);
+  glEnable(GL_BLEND);
+  return true;
+}
+static void pictureDrawInto(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh, float dim, GLuint target);
 void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh, float dim) {
   if (windowReleased) return;
+  if (p->interp) {
+    if (p->fgPending) { p->fgPending = false; framegenAdvance(p); }
+    if (fabsf(p->fgPhase - 1) > 0.001f && framegenMake(p, p->fgPhase)) {  // a made frame (time 1: the picture itself)
+      std::swap(p->tex, p->ipMid);
+#ifdef SW2_NES_PICTURE
+      if (p->ipMidCOk) std::swap(p->colorTex, p->ipMidC);
+#endif
+      pictureDrawInto(p, x, y, dw, dh, sx, sy, sw, sh, dim, 0);
+      std::swap(p->tex, p->ipMid);
+#ifdef SW2_NES_PICTURE
+      if (p->ipMidCOk) std::swap(p->colorTex, p->ipMidC);
+#endif
+    } else pictureDrawInto(p, x, y, dw, dh, sx, sy, sw, sh, dim, 0);
+    return;
+  }
+  p->ipValid = p->ipValidC = p->ipLastOk = p->ipLastCOk = p->fgPending = false;  // (no framegen: it starts again from the next picture)
+  const bool beam = p->beamN > 1.5f && beamProg && beamTargets(p);
+  if (!beam) { pictureDrawInto(p, x, y, dw, dh, sx, sy, sw, sh, dim, 0); return; }
+  if (p->beamSub < 0.5f) {  // a new frame: finish it into the other target (the last one becomes the previous frame)
+    p->beamCur ^= 1;
+    pictureDrawInto(p, x, y, dw, dh, sx, sy, sw, sh, dim, p->beamFbo[p->beamCur]);
+  }
+  glUseProgram(beamProg);
+  glUniform2f(bScreen, SCREEN_W, SCREEN_H);
+  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, p->beamTex[p->beamCur]); glUniform1i(bCur, 0);
+  glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, p->beamTex[p->beamCur ^ 1]); glUniform1i(bPrev, 1);
+  glActiveTexture(GL_TEXTURE0);
+  const float top = (float)std::max(0, y), bottom = (float)std::min((int)SCREEN_H, y + dh);  // the picture's rows
+  glUniform2f(bSpan, top, std::max(1.0f, bottom - top));
+  glUniform2f(bBeam, p->beamN, p->beamSub);
+  glUniform1f(bBfi, p->beamBfi ? 1.0f : 0.0f);
+  glUniform1f(bPhase, p->beamLcd ? (float)fmod(p->emuFrame * 0.001, 1.0) : 0.0f);
+  glDisable(GL_BLEND);
+  quad((float)x, (float)y, (float)dw, (float)dh, 0, 0, 1, 1);
+  glEnable(GL_BLEND);
+}
+static void pictureDrawInto(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh, float dim, GLuint target) {
   int idx = p->shader >= 0 && p->shader < progCount && progs[p->shader].prog ? p->shader : 0;
   const PicProg& g = progs[idx];
   if (!g.prog) return;
@@ -646,6 +988,7 @@ void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int s
   GLuint srcTex = aa ? p->aaOut : p->tex;
   const float texW = aa ? (float)p->fw : (float)p->w, texH = aa ? (float)p->fh : (float)p->h;
 #endif
+  if (target) { glBindFramebuffer(GL_FRAMEBUFFER, target); glViewport(0, 0, SCREEN_W, SCREEN_H); }
   glUseProgram(g.prog);
   glUniform2f(g.screen, SCREEN_W, SCREEN_H);
 #ifdef SW2_NES_PICTURE
@@ -679,6 +1022,7 @@ void pictureDraw(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int s
   glDisable(GL_BLEND);
   quad((float)x, (float)y, (float)dw, (float)dh, 0, 0, 1, 1);
   glEnable(GL_BLEND);
+  if (target) glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 void pictureDrawClean(Picture* p, int x, int y, int dw, int dh, int sx, int sy, int sw, int sh) {
   if (!p) return;
@@ -693,7 +1037,14 @@ void pictureDrawClean(Picture* p, int x, int y, int dw, int dh, int sx, int sy, 
 }
 void pictureSetShader(Picture* p, int shader) { p->shader = shader; }
 void pictureSetBoost(Picture* p, float exponent) { p->boost = exponent; }
-void pictureSetBeam(Picture* p, int subframes, int current) { p->beamN = (float)subframes; p->beamSub = (float)current; }
+void pictureSetBeam(Picture* p, int subframes, int current, bool lcd, bool bfi) { p->beamN = (float)subframes; p->beamSub = (float)current; p->beamLcd = lcd; p->beamBfi = bfi; p->interp = false; }
+void pictureSetInterp(Picture* p, int current) {
+  p->beamN = 2; p->beamSub = (float)current; p->interp = true;
+  if (current == 0) p->fgPending = true;
+  p->fgPhase = current == 0 ? 0.5f : 1;
+}
+void pictureFramegenNext(Picture* p) { p->fgPending = true; p->interp = true; p->beamN = 2; }
+void pictureSetFramegen(Picture* p, float t) { p->fgPhase = t; p->interp = true; p->beamN = 2; }
 void pictureSetUpscale(Picture* p, float rowsPerLine) { p->upscale = rowsPerLine >= 1 ? rowsPerLine : 1; }
 int shaderCount() { return progCount; }
 bool shaderOk(int i) { return i >= 0 && i < progCount && progs[i].prog; }
@@ -748,6 +1099,8 @@ int loadShaders(const std::vector<std::string>& files, std::string& log) {
   } else log += "ntsc_rgb.glsl: missing; ";
   loadSmaa(log);
 #endif
+  loadBeam(log);
+  loadInterp(log);
   return ok;
 }
 void pictureSetEffects(Picture* p, float cornerRadius, float cornerSoftness, float vignetteStrength, float vignetteStart, float curvature) {
@@ -757,6 +1110,8 @@ void pictureDestroy(Picture* p) {
   if (!p) return;
   livePictures.erase(std::remove(livePictures.begin(), livePictures.end(), p), livePictures.end());
   glDeleteTextures(1, &p->tex); glDeleteTextures(1, &p->rows); glDeleteTextures(1, &p->cols);
+  beamFree(p);
+  interpFree(p);
 #ifdef SW2_NES_PICTURE
   if (p->colorTex) { glDeleteTextures(1, &p->colorTex); glDeleteTextures(1, &p->ntscTex); glDeleteFramebuffers(1, &p->fbo); }
 #else
@@ -793,6 +1148,22 @@ void imageDestroy(Image* im) {
   liveImages.erase(std::remove(liveImages.begin(), liveImages.end(), im), liveImages.end());
   glDeleteTextures(1, &im->tex); delete im;
 }
+// Anisotropic filtering (EXT_texture_filter_anisotropic) for smooth images: box art drawn at an
+// angle or squeezed (the rotating box, the spine) stays sharp along its long side. 16x, or the
+// most the GPU offers; 0 where the extension is missing (then not set).
+static float anisotropy() {
+  static float a = -1;
+  if (a < 0) {
+    a = 0;
+    const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+    if (ext && strstr(ext, "texture_filter_anisotropic")) {
+      GLfloat mx = 0; glGetFloatv(0x84FF /* MAX_TEXTURE_MAX_ANISOTROPY */, &mx);
+      a = mx >= 2 ? std::min(16.0f, (float)mx) : 0;
+    }
+  }
+  return a;
+}
+float textureAnisotropy() { return anisotropy(); }
 Image* imageCreateSmooth(int w, int h, const uint32_t* rgba) {
   Image* im = new Image();
   im->w = w; im->h = h; glGenTextures(1, &im->tex);
@@ -801,6 +1172,7 @@ Image* imageCreateSmooth(int w, int h, const uint32_t* rgba) {
   glGenerateMipmap(GL_TEXTURE_2D);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  if (anisotropy() > 0) glTexParameterf(GL_TEXTURE_2D, 0x84FE /* TEXTURE_MAX_ANISOTROPY */, anisotropy());
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   return im;
@@ -1360,6 +1732,7 @@ bool displayInfo(unsigned& hz, bool& vrr, bool& can120) {
   hz = h; vrr = v;
   return true;
 }
+void finishDrawing() { if (!windowReleased) glFinish(); }
 void waitPrevious() {
   if (!lastFence) return;
   double t0 = msNow();

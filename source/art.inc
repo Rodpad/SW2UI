@@ -71,12 +71,14 @@ static void startBoxArt(bool again, int limit = 0) {
   if (boxart::start(artSystem(), games, again, read, limit)) showToast("Looking for box art...", 2500);
   else if (!boxart::status().message.empty()) showToast(boxart::status().message, 4000);
 }
+// A box's edges with no image (a SNES box's short edges, or every edge when there is no side image): black.
+static const Color NO_SIDE_COLOR{0, 0, 0, 1};
 struct ArtTex {
   gfx::Image* img = nullptr; gfx::Image* back = nullptr; gfx::Image* spineImg = nullptr;  // box front, back, spine
   gfx::Image* snap = nullptr;  // a gameplay screenshot
   Color spine{0.2f, 0.2f, 0.25f, 1}; bool tried = false;
   bool loading = false;  // its images are being decoded (in the background)
-  Color sideColor{0, 0, 0, 1};  // the edges without an image: black, or the side image's average colour
+  Color sideColor = NO_SIDE_COLOR;  // the edges without an image
   float sideRatio = 0;  // the side image's short edge against its long one (the box's depth against its length), 0 without one
   bool hasInfo = false; string title, line, line2, bio, source;  // details (boxart::infoPath): publisher; year and genre
 };
@@ -186,7 +188,7 @@ static unsigned char* packDecode(const string& name, int& w, int& h) {
 struct CoverJob { string name, path; };
 struct CoverDone { string name; int w = 0, h = 0; unsigned char* px = nullptr; };
 struct PanelImg { int w = 0, h = 0; unsigned char* px = nullptr; };
-struct PanelDone { string name; int gen = 0; PanelImg front, back, side; Color spine{0.2f, 0.2f, 0.25f, 1}, sideColor{0, 0, 0, 1}; float sideRatio = 0; };
+struct PanelDone { string name; int gen = 0; PanelImg front, back, side; Color spine{0.2f, 0.2f, 0.25f, 1}, sideColor = NO_SIDE_COLOR; float sideRatio = 0; };
 static vector<CoverJob> coverWanted;  // what to decode next, most wanted first (set again every frame)
 static vector<CoverDone> coverDone;   // decoded, waiting for their textures
 static vector<std::pair<string, int>> panelWanted;  // the details panel's game (and the cache's generation then)
@@ -206,12 +208,8 @@ static PanelDone decodePanel(const string& name, int gen) {
   if (d.back.px && plainImage((const uint32_t*)d.back.px, (size_t)d.back.w * d.back.h)) { stbi_image_free(d.back.px); d.back.px = nullptr; }  // (a flat placeholder)
   d.side.px = decodeFile(boxart::spinePath(sys, name), d.side.w, d.side.h);
   if (d.side.px && plainImage((const uint32_t*)d.side.px, (size_t)d.side.w * d.side.h)) { stbi_image_free(d.side.px); d.side.px = nullptr; }
-  if (d.side.px) {  // the side: its proportions give the box's depth, its average colour the two plain edges
+  if (d.side.px)  // the side: its proportions give the box's depth (the two plain edges stay NO_SIDE_COLOR)
     d.sideRatio = (float)std::min(d.side.w, d.side.h) / std::max(d.side.w, d.side.h);
-    double r = 0, g = 0, b = 0; const uint32_t* q = (const uint32_t*)d.side.px; const size_t n = (size_t)d.side.w * d.side.h;
-    for (size_t i = 0; i < n; i++) { r += q[i] & 255; g += (q[i] >> 8) & 255; b += (q[i] >> 16) & 255; }
-    d.sideColor = Color{(float)(r / (n * 255.0)), (float)(g / (n * 255.0)), (float)(b / (n * 255.0)), 1};
-  }
   {  // the top and bottom: the front's left edge, averaged and darkened
     double r = 0, g = 0, b = 0; const int w = d.front.w, h = d.front.h, edge = std::max(1, w / 30); const uint32_t* px = (const uint32_t*)d.front.px;
     for (int y = 0; y < h; y++) for (int x = 0; x < edge; x++) { const uint32_t p = px[y * w + x]; r += p & 255; g += (p >> 8) & 255; b += (p >> 16) & 255; }
