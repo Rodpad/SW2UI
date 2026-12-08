@@ -26,10 +26,12 @@ static void drawMessage() {
   }
 }
 
+// Set by the app each frame: how far to lift toasts (above the cycle menu's bar, which is where they'd be).
+static float toastRaise = 0;
 static void drawToast() {
   if (!toastUntil) return;
   float w = glyphTextWidth(toastText, 20) + 36, h = 20 * LH + 20;
-  float x = roundf((gfx::UI_W - w) / 2), y = gfx::UI_H - 28 - h;
+  float x = roundf((gfx::UI_W - w) / 2), y = gfx::UI_H - 28 - h - toastRaise;
   gfx::rect(x, y, w, h, col(C_PANEL, 0.96f), 8, 1, col(C_LINE));
   textMid(toastText, x + 18, y, h, 20, col(C_TEXT));
 }
