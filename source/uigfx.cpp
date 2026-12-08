@@ -1439,7 +1439,9 @@ static bool initGL(std::string& error) {
   return true;
 }
 
+static void shotJoin();
 void shutdown() {
+  shotJoin();  // (a screenshot being written is finished first)
   for (int i = 0; i < 3; i++) if (faces[i]) FT_Done_Face(faces[i]);
   for (int i = 0; i < 2; i++) if (altFaces[i]) FT_Done_Face(altFaces[i]);
   if (fallbackFace) { FT_Done_Face(fallbackFace); fallbackFace = NULL; fallbackData.clear(); }
@@ -1498,16 +1500,48 @@ bool gpuTimerAvailable() { return timerOk; }
 static GLsync lastFence = 0;
 static double msNow() { return armTicksToNs(armGetSystemTick()) / 1e6; }
 // Saves what has been drawn so far this frame (the back buffer) as a PNG.
-bool screenshot(const char* path) {
-  if (windowReleased) return false;
-  std::vector<uint8_t> px((size_t)SCREEN_W * SCREEN_H * 4), flip((size_t)SCREEN_W * SCREEN_H * 4);
-  glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glReadPixels(0, 0, SCREEN_W, SCREEN_H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-  for (int y = 0; y < SCREEN_H; y++) memcpy(&flip[(size_t)y * SCREEN_W * 4], &px[(size_t)(SCREEN_H - 1 - y) * SCREEN_W * 4], SCREEN_W * 4);
+// The read-back is quick, but encoding and writing a 1920x1080 PNG to the SD card takes a few hundred
+// milliseconds: done on the main thread it froze the picture, so a worker thread does it (one at a time).
+static Thread shotThread;
+static bool shotThreadMade = false;
+static std::atomic<bool> shotBusy{false};
+static std::vector<uint8_t> shotPixels;
+static std::string shotPath;
+static void shotMain(void*) {
+  std::vector<uint8_t> flip((size_t)SCREEN_W * SCREEN_H * 4);
+  for (int y = 0; y < SCREEN_H; y++) memcpy(&flip[(size_t)y * SCREEN_W * 4], &shotPixels[(size_t)(SCREEN_H - 1 - y) * SCREEN_W * 4], SCREEN_W * 4);
   for (size_t i = 3; i < flip.size(); i += 4) flip[i] = 255;
+  std::vector<uint8_t>().swap(shotPixels);
   png_image img; memset(&img, 0, sizeof img);
   img.version = PNG_IMAGE_VERSION; img.width = SCREEN_W; img.height = SCREEN_H; img.format = PNG_FORMAT_RGBA;
-  return png_image_write_to_file(&img, path, 0, flip.data(), SCREEN_W * 4, NULL) != 0;
+  const std::string part = shotPath + ".part";  // (complete files only under the real name)
+  if (png_image_write_to_file(&img, part.c_str(), 0, flip.data(), SCREEN_W * 4, NULL)) { remove(shotPath.c_str()); rename(part.c_str(), shotPath.c_str()); }
+  else remove(part.c_str());
+  shotBusy.store(false);
+}
+static void shotJoin() {
+  if (!shotThreadMade) return;
+  threadWaitForExit(&shotThread); threadClose(&shotThread); shotThreadMade = false;
+}
+bool screenshotBusy() { return shotBusy.load(); }
+bool screenshot(const char* path, bool background) {
+  if (windowReleased) return false;
+  if (shotBusy.load() && !background) shotJoin();  // (waits for the one being written)
+  if (shotBusy.load()) return false;
+  shotJoin();  // (the last one, finished)
+  shotPixels.assign((size_t)SCREEN_W * SCREEN_H * 4, 0);
+  glGetError();
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(0, 0, SCREEN_W, SCREEN_H, GL_RGBA, GL_UNSIGNED_BYTE, shotPixels.data());
+  if (glGetError() != GL_NO_ERROR) { std::vector<uint8_t>().swap(shotPixels); return false; }
+  shotPath = path; shotBusy.store(true);
+  if (background && R_SUCCEEDED(threadCreate(&shotThread, shotMain, nullptr, nullptr, 0x10000, 0x3B, -2))) {
+    if (R_SUCCEEDED(threadStart(&shotThread))) { shotThreadMade = true; return true; }
+    threadClose(&shotThread);
+  }
+  shotMain(nullptr);  // (no thread, or asked to wait: here, as before)
+  FILE* f = fopen(path, "rb"); if (f) fclose(f);
+  return f != nullptr;
 }
 // Called only after saving a state, while the game picture is on the back buffer.
 bool screenshotThumbnail(const char* path) {

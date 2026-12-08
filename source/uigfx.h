@@ -42,7 +42,8 @@ void snapshotFree();
 bool presenterStart(std::function<void()> draw, int core, int priority);
 void presenterStop();
 int generation();        // changes when GL was built again (pictures need their CRT set-up again)
-bool screenshot(const char* path);
+bool screenshot(const char* path, bool background = true);  // background: written by a worker thread (no freeze)
+bool screenshotBusy();                // a screenshot still being written
 bool screenshotThumbnail(const char* path);
 double gpuMs();             // GPU time per frame (smoothed), -1 if unknown
 bool gpuTimerAvailable();  // the frame drawn so far, as PNG
