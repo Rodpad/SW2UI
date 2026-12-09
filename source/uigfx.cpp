@@ -1143,6 +1143,14 @@ void imageDraw(Image* im, float x, float y, float w, float h, float alpha) {
   glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, im->tex); glUniform1i(tTex, 0);
   quad(x, y, w, h, 0, 0, 1, 1);
 }
+void imageDrawPart(Image* im, float x, float y, float w, float h, float u0, float v0, float u1, float v1) {
+  if (windowReleased) return;
+  x *= UI_SCALE; y *= UI_SCALE; w *= UI_SCALE; h *= UI_SCALE;
+  glUseProgram(texProg); setScreen(tScreen);
+  glUniform1i(tMode, 0); glUniform4f(tColor, 1, 1, 1, opacity);
+  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, im->tex); glUniform1i(tTex, 0);
+  quad(x, y, w, h, u0, v0, u1, v1);
+}
 void imageDestroy(Image* im) {
   if (!im) return;
   liveImages.erase(std::remove(liveImages.begin(), liveImages.end(), im), liveImages.end());

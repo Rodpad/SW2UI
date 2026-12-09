@@ -173,6 +173,8 @@ struct Image;
 Image* imageCreate(int w, int h);
 void imageUpload(Image* im, const uint32_t* rgba);
 void imageDraw(Image* im, float x, float y, float w, float h, float alpha = 1.0f);
+// Draws the part of the image from (u0, v0) to (u1, v1), as fractions of its size.
+void imageDrawPart(Image* im, float x, float y, float w, float h, float u0, float v0, float u1, float v1);
 void imageDestroy(Image* im);
 // A smooth-scaled image (mipmapped), for art shown at any size.
 Image* imageCreateSmooth(int w, int h, const uint32_t* rgba);  // mipmapped, anisotropic where the GPU has it
